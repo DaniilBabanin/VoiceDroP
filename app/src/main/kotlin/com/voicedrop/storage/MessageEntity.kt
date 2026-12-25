@@ -75,5 +75,7 @@ data class MessageEntity(
         const val DELIVERY_PENDING = 0
         const val DELIVERY_DELIVERED = 1
         const val DELIVERY_GAVE_UP = 2
+        /** Too big for the relay. Sending it again cannot help. */
+        const val DELIVERY_TOO_LARGE = 3
     }
 }

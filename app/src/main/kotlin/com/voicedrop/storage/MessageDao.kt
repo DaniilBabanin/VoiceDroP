@@ -47,6 +47,13 @@ interface MessageDao {
     )
     fun markGaveUpBlocking(uuid: String): Int
 
+    /** The relay refused the frame for its size. */
+    @Query(
+        "UPDATE messages SET delivery_state = ${MessageEntity.DELIVERY_TOO_LARGE} " +
+            "WHERE uuid = :uuid AND delivery_state = ${MessageEntity.DELIVERY_PENDING}"
+    )
+    fun markTooLargeBlocking(uuid: String): Int
+
     /**
      * Played-receipt (spec `16-played-receipt.md` §2). The guards keep a peer from
      * changing inbound rows, messages sent to someone else, or a deleted or never sent
@@ -79,6 +86,9 @@ interface MessageDao {
 
     @Query("SELECT * FROM messages WHERE state = ${MessageEntity.STATE_OUTBOX} AND createdAt < :olderThanMs")
     suspend fun getExpiredOutbox(olderThanMs: Long): List<MessageEntity>
+
+    @Query("SELECT * FROM messages WHERE uuid = :uuid")
+    fun getByUuidBlocking(uuid: String): MessageEntity?
 
     @Query("SELECT EXISTS(SELECT 1 FROM messages WHERE uuid = :uuid)")
     fun existsBlocking(uuid: String): Boolean

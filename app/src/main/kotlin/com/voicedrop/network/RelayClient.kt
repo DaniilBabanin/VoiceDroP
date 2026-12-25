@@ -38,9 +38,11 @@ class RelayClient(
     private val workerUrl: String,
     private val ownFingerprint: String
 ) {
-    suspend fun upload(peerFingerprint: String, frame: ByteArray, tokens: TokenSource): Boolean {
+    suspend fun upload(peerFingerprint: String, frame: ByteArray, tokens: TokenSource): Handover {
         val body = frame.toRequestBody("application/octet-stream".toMediaType())
-        return call("upload", url("relay", ownFingerprint, peerFingerprint), tokens, { post(body) }) { true } ?: false
+        val url = url("relay", ownFingerprint, peerFingerprint)
+        return call("upload", url, tokens, { post(body) }, ifTooLarge = Handover.TOO_LARGE) { Handover.RELAY }
+            ?: Handover.NONE
     }
 
     /** Null when the pull failed. */
@@ -79,12 +81,17 @@ class RelayClient(
         url: HttpUrl,
         tokens: TokenSource,
         method: Request.Builder.() -> Request.Builder,
+        ifTooLarge: T? = null,
         onSuccess: (Response) -> T
     ): T? {
         suspend fun attempt(token: String): Pair<Int, T?> = withContext(Dispatchers.IO) {
             val request = Request.Builder().url(url).addHeader("Authorization", "Bearer $token").method().build()
             httpClient.newCall(request).execute().use { response ->
-                response.code to if (response.isSuccessful) onSuccess(response) else null
+                response.code to when {
+                    response.isSuccessful -> onSuccess(response)
+                    response.code == 413 -> ifTooLarge
+                    else -> null
+                }
             }
         }
         return try {

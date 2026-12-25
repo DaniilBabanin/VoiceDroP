@@ -2,11 +2,11 @@
   "formatVersion": 1,
   "database": {
     "version": 8,
-    "identityHash": "cdbdb97f0931ccbfe7fcceaf0a59e8e9",
+    "identityHash": "f4ea1fe359bbb664846fbc36634e3b77",
     "entities": [
       {
         "tableName": "contacts",
-        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` TEXT NOT NULL, `name` TEXT NOT NULL, `publicKeyBase64` TEXT NOT NULL, `addedAt` INTEGER NOT NULL, `autoDeleteAfterMs` INTEGER NOT NULL, `pending_repair` INTEGER NOT NULL, `dhs_priv_wrapped` BLOB, `dhs_priv_hmac` BLOB, `dhs_pub` BLOB, `dhr_pub` BLOB, `rk_wrapped` BLOB NOT NULL, `rk_hmac` BLOB NOT NULL, `cks_wrapped` BLOB, `cks_hmac` BLOB, `ckr_wrapped` BLOB, `ckr_hmac` BLOB, `ns` INTEGER NOT NULL, `nr` INTEGER NOT NULL, `pn` INTEGER NOT NULL, `reset_epoch` INTEGER NOT NULL, `reset_nonce` BLOB, `expecting_ack` INTEGER NOT NULL, `auto_reset_window_start` INTEGER NOT NULL, `auto_reset_count_24h` INTEGER NOT NULL, `last_auto_reset_at` INTEGER NOT NULL, `inbound_reset_window_start` INTEGER NOT NULL, `inbound_reset_count_24h` INTEGER NOT NULL, `budget_exhausted_until` INTEGER NOT NULL, `consecutive_aead_failures` INTEGER NOT NULL, `consecutive_aead_failures_window_start` INTEGER NOT NULL, `soft_prompt_dismissed_until` INTEGER NOT NULL, `verified_at` INTEGER, `verified_fp_pair_hash` BLOB, PRIMARY KEY(`id`))",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` TEXT NOT NULL, `name` TEXT NOT NULL, `publicKeyBase64` TEXT NOT NULL, `addedAt` INTEGER NOT NULL, `autoDeleteAfterMs` INTEGER NOT NULL, `pending_repair` INTEGER NOT NULL, `dhs_priv_wrapped` BLOB, `dhs_priv_hmac` BLOB, `dhs_pub` BLOB, `dhr_pub` BLOB, `rk_wrapped` BLOB NOT NULL, `rk_hmac` BLOB NOT NULL, `cks_wrapped` BLOB, `cks_hmac` BLOB, `ckr_wrapped` BLOB, `ckr_hmac` BLOB, `ns` INTEGER NOT NULL, `nr` INTEGER NOT NULL, `pn` INTEGER NOT NULL, `reset_epoch` INTEGER NOT NULL, `reset_nonce` BLOB, `expecting_ack` INTEGER NOT NULL, `reset_started_at` INTEGER NOT NULL DEFAULT 0, `auto_reset_window_start` INTEGER NOT NULL, `auto_reset_count_24h` INTEGER NOT NULL, `last_auto_reset_at` INTEGER NOT NULL, `inbound_reset_window_start` INTEGER NOT NULL, `inbound_reset_count_24h` INTEGER NOT NULL, `budget_exhausted_until` INTEGER NOT NULL, `consecutive_aead_failures` INTEGER NOT NULL, `consecutive_aead_failures_window_start` INTEGER NOT NULL, `soft_prompt_dismissed_until` INTEGER NOT NULL, `verified_at` INTEGER, `verified_fp_pair_hash` BLOB, PRIMARY KEY(`id`))",
         "fields": [
           {
             "fieldPath": "id",
@@ -130,6 +130,13 @@
             "columnName": "expecting_ack",
             "affinity": "INTEGER",
             "notNull": true
+          },
+          {
+            "fieldPath": "reset_started_at",
+            "columnName": "reset_started_at",
+            "affinity": "INTEGER",
+            "notNull": true,
+            "defaultValue": "0"
           },
           {
             "fieldPath": "auto_reset_window_start",
@@ -728,7 +735,7 @@
     ],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'cdbdb97f0931ccbfe7fcceaf0a59e8e9')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'f4ea1fe359bbb664846fbc36634e3b77')"
     ]
   }
 }

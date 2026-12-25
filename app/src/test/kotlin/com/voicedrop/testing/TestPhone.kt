@@ -10,12 +10,15 @@ import com.voicedrop.crypto.Bootstrap
 import com.voicedrop.crypto.MessagePayload
 import com.voicedrop.crypto.RatchetDecryptAndPersist
 import com.voicedrop.crypto.RatchetEncryptAndSend
+import com.voicedrop.crypto.RatchetSealer
 import com.voicedrop.crypto.RatchetState
 import com.voicedrop.crypto.RatchetStatePersistence
 import com.voicedrop.crypto.ResetReceive
 import com.voicedrop.network.FrameOutcome
+import com.voicedrop.network.Handover
 import com.voicedrop.network.InboundFrameProcessor
 import com.voicedrop.network.IngestRateLimiter
+import com.voicedrop.network.PendingOutboxReplay
 import com.voicedrop.notification.IncomingNotifier
 import com.voicedrop.storage.AppDatabase
 import com.voicedrop.storage.ContactEntity
@@ -24,12 +27,14 @@ import com.voicedrop.storage.PendingOutboundFrameEntity
 import com.voicedrop.storage.PrekeyEpochEntity
 import com.voicedrop.storage.TransportType
 import com.voicedrop.util.bytesToHex
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import java.io.Closeable
 import java.io.File
 import java.nio.file.Files
 
 /** Time shared by the phones of one test. */
-class TestClock(var now: Long = 1_800_000_000_000L)
+open class TestClock(open var now: Long = 1_800_000_000_000L)
 
 /**
  * One phone: its own database, wrap keys, identity and files, running the production
@@ -56,7 +61,10 @@ class TestPhone(private val clock: TestClock) : Closeable {
     val messagesDir: File = Files.createTempDirectory("phone").toFile()
     val notifiedMessageIds = mutableListOf<String>()
 
-    private val sender = RatchetEncryptAndSend(db, wrapMac, fingerprint32, { _, _ -> }, { clock.now })
+    /** Called when something may have been queued: after [send], [receive] and a reset by the app. */
+    var onQueued: () -> Unit = {}
+
+    private val sender = RatchetEncryptAndSend(db, wrapMac, fingerprint32, { _, _ -> onQueued() }, { clock.now })
     private val receiver = RatchetDecryptAndPersist(db, wrapMac, fingerprint32, { clock.now })
     val resetReceive = ResetReceive(
         db, wrapMac, fingerprint32,
@@ -78,6 +86,7 @@ class TestPhone(private val clock: TestClock) : Closeable {
             override fun cancelNotification(notifId: Int) = Unit
         },
         isKnownStranger = { false },
+        onProcessed = { onQueued() },
         clock = { clock.now }
     )
 
@@ -153,9 +162,25 @@ class TestPhone(private val clock: TestClock) : Closeable {
         wireBytes(row)
     }
 
+    /** The production outbox of this phone. [link] is the way to the peer. */
+    fun outbox(dispatcher: CoroutineDispatcher = Dispatchers.IO, link: suspend (ByteArray) -> Handover) =
+        PendingOutboxReplay(
+            db, wrapMac, RatchetSealer(db, wrapMac, fingerprint32), { _, frame -> link(frame) }, { clock.now }, {}, dispatcher
+        )
+
+    /** Sends what is due, once. [link] returns false when the peer cannot be reached. */
+    suspend fun flush(link: suspend (ByteArray) -> Boolean): PendingOutboxReplay.Pass =
+        outbox { if (link(it)) Handover.DIRECT else Handover.NONE }.sendDue(peerId, RETRY_DELAY_MS)
+
     suspend fun contact(): ContactEntity = db.contactDao().getById(peerId)!!
 
     suspend fun messages(): List<MessageEntity> = db.messageDao().getByContactList(peerId)
+
+    /** What the user can listen to, in the order it was sent. */
+    suspend fun inboundTexts(): List<String> = messages()
+        .filter { it.direction == MessageEntity.DIRECTION_INBOUND }
+        .sortedBy { it.createdAt }
+        .map { File(it.encryptedFilePath!!).readText() }
 
     override fun close() {
         db.close()
@@ -163,12 +188,20 @@ class TestPhone(private val clock: TestClock) : Closeable {
     }
 
     companion object {
+        const val RETRY_DELAY_MS = 5_000L
+
         /** A paired couple: first the lower fingerprint ("Alice", who can send at once), then the higher. */
         suspend fun pair(clock: TestClock): Pair<TestPhone, TestPhone> {
             val (alice, bob) = listOf(TestPhone(clock), TestPhone(clock)).sortedBy { it.fingerprint }
             alice.pairWith(bob)
             bob.pairWith(alice)
             return alice to bob
+        }
+
+        /** Lets both phones exchange everything they have queued, until nothing changes any more. */
+        suspend fun sync(one: TestPhone, other: TestPhone) = repeat(6) {
+            one.flush { other.receive(it); true }
+            other.flush { one.receive(it); true }
         }
 
         fun voice(text: String = "audio", deleteAfterMs: Long = 0L): ByteArray =

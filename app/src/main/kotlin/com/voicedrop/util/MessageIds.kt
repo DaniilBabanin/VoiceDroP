@@ -32,7 +32,7 @@ internal object MessageIds {
             .putLong(uuid.leastSignificantBits)
             .array()
 
-    private fun toUuid(bytes: ByteArray): UUID {
+    fun toUuid(bytes: ByteArray): UUID {
         require(bytes.size == UUID_BYTES) { "frame uuid must be $UUID_BYTES bytes" }
         val buffer = ByteBuffer.wrap(bytes)
         return UUID(buffer.long, buffer.long)

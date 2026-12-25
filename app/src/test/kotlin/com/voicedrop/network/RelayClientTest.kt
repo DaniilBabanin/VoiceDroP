@@ -72,7 +72,7 @@ class RelayClientTest {
     fun `upload and pull also renew an expired token`() = runBlocking {
         answer(401)
         answer(200)
-        assertTrue(client.upload(peer, byteArrayOf(1, 2), tokens))
+        assertEquals(Handover.RELAY, client.upload(peer, byteArrayOf(1, 2), tokens))
         assertEquals("/relay/$own/$peer", server.takeRequest().path)
         assertArrayEquals(byteArrayOf(1, 2), server.takeRequest().body.readByteArray())
 
@@ -80,6 +80,16 @@ class RelayClientTest {
         answer(401)
         answer(200, """{"frames":[],"ids":[]}""")
         assertEquals(0, client.pull(peer, null, tokens)!!.items.size)
+    }
+
+    @Test
+    fun `a frame that is too large is refused for good, other errors are not`() = runBlocking {
+        answer(413)
+        assertEquals(Handover.TOO_LARGE, client.upload(peer, ByteArray(1), tokens))
+        answer(507)
+        assertEquals("the mailbox is full, which passes", Handover.NONE, client.upload(peer, ByteArray(1), tokens))
+        answer(413)
+        assertNull("only uploads can be too large", client.pull(peer, null, tokens))
     }
 
     @Test
@@ -102,9 +112,9 @@ class RelayClientTest {
         answer(500)
         assertNull(client.pull(peer, null, tokens))
         tokens.current = null
-        assertFalse("no token", client.upload(peer, ByteArray(1), tokens))
+        assertEquals("no token", Handover.NONE, client.upload(peer, ByteArray(1), tokens))
         tokens.current = "old"
         server.shutdown()
-        assertFalse("no connection", client.upload(peer, ByteArray(1), tokens))
+        assertEquals("no connection", Handover.NONE, client.upload(peer, ByteArray(1), tokens))
     }
 }

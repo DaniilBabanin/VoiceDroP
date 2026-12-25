@@ -1,5 +1,6 @@
 package com.voicedrop.storage
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 
@@ -46,6 +47,9 @@ data class ContactEntity(
     val reset_epoch: Int = 0,
     val reset_nonce: ByteArray? = null,
     val expecting_ack: Int = 0,
+    /** When this phone entered [reset_epoch]. See [com.voicedrop.crypto.shouldOfferRePairing]. */
+    @ColumnInfo(defaultValue = "0")
+    val reset_started_at: Long = 0L,
     val auto_reset_window_start: Long = 0L,
     val auto_reset_count_24h: Int = 0,
     val last_auto_reset_at: Long = 0L,

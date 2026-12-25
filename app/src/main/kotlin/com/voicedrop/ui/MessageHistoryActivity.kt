@@ -341,8 +341,8 @@ class MessageHistoryActivity : AppCompatActivity() {
 
     /**
      * DR17.5 W5 — "Reset secure session" affordance. Atomically wipes the ratchet
-     * and enqueues an outbound RESET; [ResetRetransmitJob] (running in the service)
-     * resumes the retransmit schedule via the connectivity callback / next replay.
+     * and enqueues an outbound RESET, which the outbox (running in the service) sends
+     * until the peer answers.
      */
     private fun showResetSessionConfirm() {
         AlertDialog.Builder(this)

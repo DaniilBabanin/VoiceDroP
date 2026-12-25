@@ -17,6 +17,7 @@ val Migration_7_8 = object : Migration(7, 8) {
         createReceivedFrames(db)
         fillReceivedFrames(db)
         addOutboxColumns(db)
+        db.execSQL("ALTER TABLE contacts ADD COLUMN reset_started_at INTEGER NOT NULL DEFAULT 0")
         assignResetRoles(db)
         settlePlayedMessages(db)
         // Placeholder rows for failed sends had a dashed id, which outbound lookups never match.
@@ -67,13 +68,19 @@ val Migration_7_8 = object : Migration(7, 8) {
             "UPDATE pending_outbound_frames SET session_epoch = 0 " +
                 "WHERE contact_id IN (SELECT id FROM contacts WHERE reset_epoch = 0)"
         )
+        // Version 7 counted every try. For these kinds the number now selects how long to wait.
+        db.execSQL(
+            "UPDATE pending_outbound_frames SET attempts = 0 " +
+                "WHERE frame_kind != ${PendingOutboundFrameEntity.FRAME_KIND_RECEIPT}"
+        )
     }
 
     /**
      * An `active` prekey at the current epoch means the peer started this reset and we
      * accepted it. Version 7 then blocked sending until an acknowledgement that no
-     * version ever sends. The initiator still has its key `pending`; its rows get
-     * their role at the first replay, from the nonce inside the frame.
+     * version ever sends. Any other reset row is our own request. Version 7 could also
+     * queue replies while it was waiting, but it dropped every reset row after ten
+     * minutes, so telling those apart is not worth opening the frames.
      */
     private fun assignResetRoles(db: SupportSQLiteDatabase) {
         val respondedToReset =
@@ -82,6 +89,10 @@ val Migration_7_8 = object : Migration(7, 8) {
         db.execSQL(
             "UPDATE pending_outbound_frames SET reset_role = ${PendingOutboundFrameEntity.RESET_ROLE_REPLY} " +
                 "WHERE frame_kind = ${PendingOutboundFrameEntity.FRAME_KIND_RESET} AND contact_id IN ($respondedToReset)"
+        )
+        db.execSQL(
+            "UPDATE pending_outbound_frames SET reset_role = ${PendingOutboundFrameEntity.RESET_ROLE_INITIATION} " +
+                "WHERE frame_kind = ${PendingOutboundFrameEntity.FRAME_KIND_RESET} AND reset_role IS NULL"
         )
         db.execSQL("UPDATE contacts SET expecting_ack = 0 WHERE expecting_ack != 0 AND id IN ($respondedToReset)")
     }

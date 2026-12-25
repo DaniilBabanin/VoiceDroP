@@ -46,6 +46,7 @@ internal fun loadContactFromCursor(c: Cursor): ContactEntity {
         reset_epoch = ints("reset_epoch"),
         reset_nonce = blobOrNull("reset_nonce"),
         expecting_ack = ints("expecting_ack"),
+        reset_started_at = lng("reset_started_at"),
         auto_reset_window_start = lng("auto_reset_window_start"),
         auto_reset_count_24h = ints("auto_reset_count_24h"),
         last_auto_reset_at = lng("last_auto_reset_at"),

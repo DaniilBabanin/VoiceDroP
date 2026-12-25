@@ -54,6 +54,8 @@ class InboundFrameProcessor(
     private val notifier: IncomingNotifier,
     /** Cheap check without database access. May only say "stranger" when it is sure. */
     private val isKnownStranger: (senderFp: String) -> Boolean,
+    /** A frame of this contact was processed, so a receipt or a reset reply may be queued. */
+    private val onProcessed: (contactId: String) -> Unit,
     private val clock: () -> Long = { System.currentTimeMillis() }
 ) {
     private val playedHandler = PlayedInboundHandler(db, clock)
@@ -90,10 +92,12 @@ class InboundFrameProcessor(
             if (contact == null) {
                 Log.w(TAG, "unknown sender ${senderId.take(8)}")
                 FrameOutcome.DONE
-            } else if (frame.kind == FrameCodec.FRAME_KIND_RESET) {
-                processReset(contact, frame)
             } else {
-                processDataOrReceipt(contact, frame, transport, lastTry)
+                val outcome =
+                    if (frame.kind == FrameCodec.FRAME_KIND_RESET) processReset(contact, frame)
+                    else processDataOrReceipt(contact, frame, transport, lastTry)
+                if (outcome == FrameOutcome.DONE) onProcessed(contact.id)
+                outcome
             }
         } catch (e: CancellationException) {
             throw e
@@ -134,6 +138,7 @@ class InboundFrameProcessor(
         } catch (e: RatchetStatePersistence.RatchetStateCorrupt) {
             Log.e(TAG, "structural corruption for $fp — firing auto-reset evaluator")
             autoResetTrigger.onStructuralCorruption(contact.id, e)
+            onProcessed(contact.id)
             return FrameOutcome.UNREADABLE
         } catch (e: SkipLimitExceeded) {
             Log.w(TAG, "skip limit for $fp gap=${e.gap} — dropped")

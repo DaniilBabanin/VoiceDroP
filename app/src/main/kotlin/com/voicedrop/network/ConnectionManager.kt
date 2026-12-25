@@ -11,7 +11,6 @@ import com.voicedrop.crypto.AutoResetTrigger
 import com.voicedrop.crypto.KeyManager
 import com.voicedrop.crypto.RatchetDecryptAndPersist
 import com.voicedrop.crypto.ResetReceive
-import com.voicedrop.crypto.ResetRetransmitJob
 import com.voicedrop.notification.NotificationHelper
 import com.voicedrop.storage.AppDatabase
 import com.voicedrop.storage.MessageRepository
@@ -26,9 +25,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import java.io.File
@@ -46,17 +43,12 @@ import java.util.concurrent.TimeUnit
  *
  * Outbound: [transmit] is crypto-free — the wire bytes are already sealed by
  * [com.voicedrop.crypto.RatchetEncryptAndSend]. Just picks a path (existing
- * connection, LAN, STUN/P2P, relay). On all-paths-fail it starts an
- * active-backoff retry loop that drives [PendingOutboxReplay.replayAll] until
- * the contact's outbox empties or the per-kind give-up cap fires.
+ * connection, LAN, STUN/P2P, relay). It is called by the outbox only, one frame at a
+ * time per contact.
  *
- * Replay triggers:
- *   - [NetworkCallback.onAvailable] → [PendingOutboxReplay.replayAll] +
- *     [ResetRetransmitJob.onConnectivityAvailable].
- *   - LAN discovery / signaling presence: peer appearance → `replayAll()`.
- *   - [onAppForeground] → `replayAll()`.
- *   - Active backoff: per tick → `replayAll()`, exit when the contact's outbox
- *     is empty.
+ * Tells [OutboxScheduler] what may let it send: a network ([NetworkCallback.onAvailable]),
+ * a peer that appeared (LAN discovery, signaling presence), and every processed frame,
+ * which can leave a receipt or a reset reply in the outbox.
  */
 class ConnectionManager(
     private val context: Context,
@@ -68,8 +60,7 @@ class ConnectionManager(
     resetReceive: ResetReceive,
     autoResetTrigger: AutoResetTrigger,
     ingestRateLimiter: IngestRateLimiter,
-    private val pendingOutboxReplay: PendingOutboxReplay,
-    private val resetRetransmitJob: ResetRetransmitJob,
+    private val outboxScheduler: OutboxScheduler,
     private val relayFallbackEnabled: Boolean = true
 ) {
     private val ownFingerprint = keyManager.getFingerprint()
@@ -79,13 +70,10 @@ class ConnectionManager(
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
         .build()
-    // ConcurrentHashMap: these maps are touched from transmit callers, backoff
-    // coroutines, LAN discovery, signaling collectors and stop() concurrently;
-    // computeIfAbsent makes per-contact mutex creation atomic.
+    // ConcurrentHashMap: these maps are touched from transmit callers, LAN discovery,
+    // signaling collectors and stop() concurrently.
     private val connections = ConcurrentHashMap<String, PeerConnection>()
     private val connectionTransports = ConcurrentHashMap<String, TransportType>()
-    private val transmitMutexes = ConcurrentHashMap<String, Mutex>()
-    private val backoffJobs = ConcurrentHashMap<String, Job>()
     private val connector = PeerConnector()
     private val stunClient = StunClient()
 
@@ -107,7 +95,8 @@ class ConnectionManager(
         autoResetTrigger = autoResetTrigger,
         ingestRateLimiter = ingestRateLimiter,
         notifier = NotificationHelper(context),
-        isKnownStranger = { knownContactsLoaded && it !in knownContactIds }
+        isKnownStranger = { knownContactsLoaded && it !in knownContactIds },
+        onProcessed = outboxScheduler::wake
     )
     private val relayClient = RelayClient(httpClient, workerUrl, ownFingerprint)
 
@@ -126,11 +115,8 @@ class ConnectionManager(
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            Log.i(TAG, "Network available — replaying outbox + reset retransmits")
-            scope.launch {
-                pendingOutboxReplay.replayAll()
-                resetRetransmitJob.onConnectivityAvailable()
-            }
+            Log.i(TAG, "Network available")
+            outboxScheduler.networkAvailable()
         }
     }
 
@@ -169,44 +155,23 @@ class ConnectionManager(
         scope.cancel()
     }
 
-    fun onAppForeground() {
-        Log.i(TAG, "App foregrounded — replaying outbox")
-        scope.launch { pendingOutboxReplay.replayAll() }
-    }
-
     /**
      * Transmit pre-sealed wire bytes to [contactId]. Tries existing connection
-     * → LAN → STUN/P2P → relay in order. On all-paths-fail kicks off an
-     * active-backoff replay loop and returns [TransportType.UNKNOWN].
-     *
-     * Crypto-free: the bytes come from [com.voicedrop.crypto.RatchetEncryptAndSend]
-     * (or [com.voicedrop.crypto.ResetReceive]) which has already inserted a row
-     * into `pending_outbound_frames` — this method does NOT enqueue v1 outbox
-     * actions or attempt retries beyond starting the backoff job. Per-kind
-     * give-up caps live in [PendingOutboxReplay].
+     * → LAN → STUN/P2P → relay in order, once each. The frame stays in the outbox,
+     * which decides from the result when to try again.
      */
-    suspend fun transmit(contactId: String, frame: ByteArray): TransportType {
+    suspend fun transmit(contactId: String, frame: ByteArray): Handover {
         val fp = contactId.take(8)
         Log.i(TAG, "transmit fp=$fp frameBytes=${frame.size}")
-        val mutex = transmitMutexes.computeIfAbsent(contactId) { Mutex() }
-        return mutex.withLock {
-            val transport = when {
-                tryExistingConnection(contactId, frame) ->
-                    connectionTransports[contactId] ?: TransportType.UNKNOWN
-                tryLanConnect(contactId, frame) -> TransportType.LAN
-                tryStunConnect(contactId, frame) -> TransportType.P2P
-                relayFallbackEnabled && tryRelayUpload(contactId, frame) -> TransportType.RELAY
-                else -> {
-                    Log.w(TAG, "transmit fp=$fp: all paths failed — starting backoff replay")
-                    startActiveBackoff(contactId)
-                    TransportType.UNKNOWN
-                }
-            }
-            if (transport != TransportType.UNKNOWN) {
-                Log.i(TAG, "transmit fp=$fp: delivered via transport=$transport")
-            }
-            transport
+        val handover = when {
+            tryExistingConnection(contactId, frame) -> Handover.DIRECT
+            tryLanConnect(contactId, frame) -> Handover.DIRECT
+            tryStunConnect(contactId, frame) -> Handover.DIRECT
+            relayFallbackEnabled -> relayUpload(contactId, frame)
+            else -> Handover.NONE
         }
+        Log.i(TAG, "transmit fp=$fp: $handover")
+        return handover
     }
 
     private suspend fun tryExistingConnection(contactId: String, frame: ByteArray): Boolean {
@@ -221,6 +186,8 @@ class ConnectionManager(
                 conn.send(frame)
                 Log.i(TAG, "path1 fp=$fp: sent via existing connection (transport=${connectionTransports[contactId]})")
                 true
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.w(TAG, "path1 fp=$fp: existing connection dead — ${e.message}")
                 connections.remove(contactId)
@@ -289,6 +256,8 @@ class ConnectionManager(
                 sendClient.disconnect()
                 hello
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.w(TAG, "path3 fp=$fp: signaling error — ${e.message}")
             return false
@@ -321,9 +290,16 @@ class ConnectionManager(
 
         val conn = PeerConnection(socket)
         registerConnection(contactId, conn, TransportType.P2P)
-        conn.send(frame)
-        Log.i(TAG, "path3 fp=$fp: sent ${frame.size} bytes via signaling/WAN path")
-        return true
+        return try {
+            conn.send(frame)
+            Log.i(TAG, "path3 fp=$fp: sent ${frame.size} bytes via signaling/WAN path")
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) { // the relay is next
+            Log.w(TAG, "path3 fp=$fp: send failed — ${e.message}")
+            false
+        }
     }
 
     private suspend fun connectAndSend(
@@ -346,47 +322,11 @@ class ConnectionManager(
             conn.send(frame)
             Log.i(TAG, "connectAndSend fp=$fp: sent ${frame.size} bytes")
             true
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.w(TAG, "connectAndSend fp=$fp: failed — ${e.message}")
             false
-        }
-    }
-
-    /**
-     * Active backoff: walk a fixed delay schedule, replay the outbox on each
-     * tick, exit early when this contact's outbox is empty. The persisted
-     * per-kind give-up cap in [PendingOutboxReplay] is the real upper bound
-     * here — this loop only adds urgency on top of the [DEFAULT_BACKOFF_MS]
-     * schedule.
-     */
-    private fun startActiveBackoff(contactId: String) {
-        val fp = contactId.take(8)
-        // The backoff tick re-enters transmit via replayAll; on failure transmit
-        // calls back in here. Cancelling+relaunching would kill the running loop
-        // and reset attempt to 0, defeating BACKOFF_MAX_ATTEMPTS — keep an active
-        // loop instead. compute() makes check-then-launch atomic.
-        backoffJobs.compute(contactId) { _, existing ->
-            if (existing?.isActive == true) return@compute existing
-            scope.launch {
-                val delays = DEFAULT_BACKOFF_MS
-                var attempt = 0
-                while (attempt < BACKOFF_MAX_ATTEMPTS) {
-                    val delayMs = delays.getOrElse(attempt) { delays.last() }
-                    if (VERBOSE) Log.d(TAG, "backoff fp=$fp: attempt $attempt — waiting ${delayMs / 1000}s")
-                    delay(delayMs)
-                    if (VERBOSE) Log.d(TAG, "backoff fp=$fp: attempt $attempt — retrying")
-                    pendingOutboxReplay.replayAll()
-                    val remaining = db.pendingOutboundFrameDao().countForContact(contactId)
-                    if (remaining == 0) {
-                        Log.i(TAG, "backoff fp=$fp: outbox empty after attempt $attempt")
-                        break
-                    }
-                    attempt++
-                }
-                if (attempt >= BACKOFF_MAX_ATTEMPTS) {
-                    Log.w(TAG, "backoff fp=$fp: max attempts reached (give-up caps still apply per row)")
-                }
-            }
         }
     }
 
@@ -478,8 +418,8 @@ class ConnectionManager(
             lanPeers[peer.fingerprint] = peer
 
             if (lanDiscovery!!.shouldInitiate(peer.fingerprint)) {
-                Log.d(TAG, "LAN: we initiate to fp=${peer.fingerprint.take(8)} — replaying outbox")
-                pendingOutboxReplay.replayAll()
+                Log.d(TAG, "LAN: we initiate to fp=${peer.fingerprint.take(8)}")
+                outboxScheduler.peerReachable(peer.fingerprint)
             } else {
                 Log.d(TAG, "LAN: peer fp=${peer.fingerprint.take(8)} initiates — we listen")
             }
@@ -527,9 +467,9 @@ class ConnectionManager(
                                 client.signals.collect { signal ->
                                     when (signal) {
                                         is Signal.PeerHello -> {
-                                            Log.i(TAG, "presence: fp=${contact.id.take(8)} appeared at ${signal.stunAddr} — replaying outbox")
+                                            Log.i(TAG, "presence: fp=${contact.id.take(8)} appeared at ${signal.stunAddr}")
                                             backoffMs = 3_000L
-                                            pendingOutboxReplay.replayAll()
+                                            outboxScheduler.peerReachable(contact.id)
                                         }
                                         is Signal.Presence -> Log.d(TAG, "presence: peer fp=${contact.id.take(8)} online=${signal.online}")
                                         is Signal.OutboxPing -> {
@@ -575,9 +515,9 @@ class ConnectionManager(
         }
     }
 
-    private suspend fun tryRelayUpload(contactId: String, frame: ByteArray): Boolean {
+    private suspend fun relayUpload(contactId: String, frame: ByteArray): Handover {
         val fp = contactId.take(8)
-        if (workerUrl.isBlank()) return false
+        if (workerUrl.isBlank()) return Handover.NONE
         Log.d(TAG, "relay fp=$fp: uploading ${frame.size} bytes")
         return relayClient.upload(contactId, frame, relayTokens(contactId))
     }
@@ -609,8 +549,6 @@ class ConnectionManager(
     companion object {
         private const val TAG = "VoiceDrop/Net"
         private const val VERBOSE = true
-        private const val BACKOFF_MAX_ATTEMPTS = 20
-        private val DEFAULT_BACKOFF_MS = listOf(5_000L, 10_000L, 20_000L, 40_000L, 60_000L)
         private const val MAX_INBOUND_CONNECTIONS = 32
         private const val INBOUND_READ_IDLE_TIMEOUT_MS = 60_000
     }

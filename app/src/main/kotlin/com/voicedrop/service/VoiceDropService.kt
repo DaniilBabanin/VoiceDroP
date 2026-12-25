@@ -24,9 +24,10 @@ import com.voicedrop.crypto.RatchetDecryptAndPersist
 import com.voicedrop.crypto.RatchetEncryptAndSend
 import com.voicedrop.crypto.MessagePayload
 import com.voicedrop.crypto.ResetReceive
-import com.voicedrop.crypto.ResetRetransmitJob
+import com.voicedrop.crypto.RatchetSealer
 import com.voicedrop.network.ConnectionManager
 import com.voicedrop.network.IngestRateLimiter
+import com.voicedrop.network.OutboxScheduler
 import com.voicedrop.network.PendingOutboxReplay
 import com.voicedrop.notification.NotificationHelper
 import com.voicedrop.storage.AppDatabase
@@ -41,10 +42,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.io.File
-import java.io.IOException
 import java.util.UUID
 
 class VoiceDropService : Service() {
@@ -58,11 +57,10 @@ class VoiceDropService : Service() {
 
     // DR17.5 W3 — long-lived ratchet components owned by the service so the
     // ConnectionManager (which routes wire bytes) gets the same instances on
-    // both inbound and outbound paths. Reset retransmit job's coroutine scope
-    // is the service scope so it survives until the service stops.
+    // both inbound and outbound paths. The outbox runs in the service scope, so it
+    // goes on until the service stops.
     private lateinit var ratchetSender: RatchetEncryptAndSend
-    private lateinit var pendingOutboxReplay: PendingOutboxReplay
-    private lateinit var resetRetransmitJob: ResetRetransmitJob
+    private lateinit var outboxScheduler: OutboxScheduler
     private lateinit var resetReceive: ResetReceive
     private lateinit var ownFingerprint32: ByteArray
 
@@ -89,28 +87,24 @@ class VoiceDropService : Service() {
 
         ownFingerprint32 = Bootstrap.fingerprintBytes(keyManager.getPublicKeyBytes())
 
-        // The transmit lambda dereferences `connectionManager` at call time, not
-        // capture time, so ACTION_RELOAD_CONFIG can swap the connection manager
-        // without breaking outbound paths.
-        val transmitForRatchet: suspend (String, ByteArray) -> Unit = { id, bytes ->
-            val transport = connectionManager.transmit(id, bytes)
-            if (transport == TransportType.UNKNOWN) {
-                // Active-backoff is already armed by transmit() and the outbox
-                // row is in place via the ratchet txn; raise so encryptAndSend's
-                // runCatching surfaces the miss for telemetry but does NOT roll
-                // back the persisted state.
-                throw IOException("transmit: no path for ${id.take(8)} — outbox replay owns retries")
-            }
-        }
-        val transmitForReplay: suspend (Int, String, ByteArray) -> Boolean = { _, id, bytes ->
-            connectionManager.transmit(id, bytes) != TransportType.UNKNOWN
-        }
+        outboxScheduler = OutboxScheduler(
+            outbox = PendingOutboxReplay(
+                db = db,
+                wrapMac = keyManager,
+                sealer = RatchetSealer(db, keyManager, ownFingerprint32),
+                // Dereferences `connectionManager` at call time, not capture time, so
+                // ACTION_RELOAD_CONFIG can swap it without breaking outbound paths.
+                transmit = { contactId, frame -> connectionManager.transmit(contactId, frame) }
+            ),
+            scope = scope,
+            keepAwake = ::keepAwakeWhileSending
+        )
 
         ratchetSender = RatchetEncryptAndSend(
             db = db,
             wrapMac = keyManager,
             ownFingerprint32 = ownFingerprint32,
-            transmit = transmitForRatchet
+            transmit = { contactId, _ -> outboxScheduler.wake(contactId) }
         )
         val ratchetReceiver = RatchetDecryptAndPersist(db, keyManager, ownFingerprint32)
         resetReceive = ResetReceive(
@@ -131,16 +125,6 @@ class VoiceDropService : Service() {
                 }
             }
         )
-        pendingOutboxReplay = PendingOutboxReplay(
-            db = db,
-            wrapMac = keyManager,
-            transmit = transmitForReplay
-        )
-        resetRetransmitJob = ResetRetransmitJob(
-            db = db,
-            replay = pendingOutboxReplay,
-            scope = scope
-        )
         val autoResetTrigger = AutoResetTrigger(db, resetReceive)
         val ingestRateLimiter = IngestRateLimiter()
 
@@ -157,8 +141,7 @@ class VoiceDropService : Service() {
             resetReceive = resetReceive,
             autoResetTrigger = autoResetTrigger,
             ingestRateLimiter = ingestRateLimiter,
-            pendingOutboxReplay = pendingOutboxReplay,
-            resetRetransmitJob = resetRetransmitJob,
+            outboxScheduler = outboxScheduler,
             relayFallbackEnabled = relayFallback
         )
         connectionManager.start()
@@ -179,26 +162,8 @@ class VoiceDropService : Service() {
             Log.e(TAG, "startForeground(idle) rejected — ${e.message}")
         }
 
-        // DR17.5 W3 startup hooks — replay any outbox accumulated while the
-        // process was killed, and resume reset retransmit schedules for any
-        // contact whose previous init didn't get acked.
-        scope.launch {
-            try {
-                pendingOutboxReplay.replayAll()
-            } catch (t: Throwable) {
-                Log.w(TAG, "startup outbox replay failed", t)
-            }
-            try {
-                for (contact in repository.getAllContacts().first()) {
-                    if (contact.expecting_ack != 0) {
-                        Log.i(TAG, "startup: resuming reset retransmit for ${contact.id.take(8)}")
-                        resetRetransmitJob.start(contact.id)
-                    }
-                }
-            } catch (t: Throwable) {
-                Log.w(TAG, "startup reset-retransmit resume failed", t)
-            }
-        }
+        // Go on with messages, receipts and resets that an earlier process left.
+        outboxScheduler.networkAvailable()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -221,23 +186,15 @@ class VoiceDropService : Service() {
                     resetReceive = resetReceive,
                     autoResetTrigger = autoResetTrigger,
                     ingestRateLimiter = ingestRateLimiter,
-                    pendingOutboxReplay = pendingOutboxReplay,
-                    resetRetransmitJob = resetRetransmitJob,
+                    outboxScheduler = outboxScheduler,
                     relayFallbackEnabled = relayFallback
                 )
                 connectionManager.start()
             }
             ACTION_FLUSH_OUTBOX -> {
-                // Triggered from QrPairActivity after pairing (auto-HELLO outbox row)
-                // and from any UI that wants an immediate replay without waiting for
-                // NetworkCallback.onAvailable.
-                scope.launch {
-                    try {
-                        pendingOutboxReplay.replayAll()
-                    } catch (t: Throwable) {
-                        Log.w(TAG, "ACTION_FLUSH_OUTBOX: replay failed", t)
-                    }
-                }
+                // From UI that queued a frame itself: pairing (auto-HELLO), session
+                // reset, retracting a message.
+                outboxScheduler.wakeAll()
             }
             ACTION_RECORD_START -> {
                 val ids = intent.getStringArrayExtra(EXTRA_CONTACT_IDS)?.toList()
@@ -555,7 +512,6 @@ class VoiceDropService : Service() {
 
     override fun onDestroy() {
         connectionManager.stop()
-        resetRetransmitJob.cancelAll()
         scope.cancel()
         // ServiceState outlives the service; a recording that ended with it must
         // not leave the buttons showing "recording".
@@ -584,6 +540,22 @@ class VoiceDropService : Service() {
         } else {
             @Suppress("DEPRECATION")
             getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+        }
+    }
+
+    /**
+     * Sending starts after the recording's own wake lock ended, and retries start by
+     * themselves. The limit is for a pass that hangs; reasoned, not measured (2026-12-25).
+     */
+    private suspend fun keepAwakeWhileSending(pass: suspend () -> Unit) {
+        val lock = (getSystemService(Context.POWER_SERVICE) as PowerManager)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "VoiceDrop:outbox")
+        lock.setReferenceCounted(false) // so releasing it after the limit is not an error
+        lock.acquire(10 * 60_000L)
+        try {
+            pass()
+        } finally {
+            lock.release()
         }
     }
 

@@ -75,12 +75,14 @@ class Migration7To8Test {
             contact(initiator, resetEpoch = 2, expectingAck = 1)
             outboxRow(uuid(1), healthy, DATA, attempts = 7)
             outboxRow(uuid(2), initiator, DATA)
+            outboxRow(uuid(3), healthy, RECEIPT, attempts = 7)
         }
         val rows = rowsByUuid()
 
         val untouchedSession = rows.getValue(outboundId(1))
         assertArrayEquals(byteArrayOf(1, 2, 3), untouchedSession.wrapped_frame)
-        assertEquals(7, untouchedSession.attempts)
+        assertEquals("tries of version 7 do not make it wait longer", 0, untouchedSession.attempts)
+        assertEquals("receipts still have a limit of tries", 7, rows.getValue(outboundId(3)).attempts)
         assertEquals(0L, untouchedSession.next_attempt_at)
         assertEquals("never reset, so sealed for epoch 0", 0, untouchedSession.session_epoch)
         assertEquals(
@@ -108,7 +110,7 @@ class Migration7To8Test {
         }
         val rows = rowsByUuid()
 
-        assertNull("decided from the frame's nonce at the first replay", rows.getValue(outboundId(1)).reset_role)
+        assertEquals(PendingOutboundFrameEntity.RESET_ROLE_INITIATION, rows.getValue(outboundId(1)).reset_role)
         assertEquals(PendingOutboundFrameEntity.RESET_ROLE_REPLY, rows.getValue(outboundId(2)).reset_role)
         val contacts = db!!.contactDao()
         assertEquals("still waiting for a reply", 1, contacts.getById(initiator)!!.expecting_ack)
@@ -223,6 +225,7 @@ class Migration7To8Test {
         const val OUTBOUND = MessageEntity.DIRECTION_OUTBOUND
         const val DATA = PendingOutboundFrameEntity.FRAME_KIND_DATA
         const val RESET = PendingOutboundFrameEntity.FRAME_KIND_RESET
+        const val RECEIPT = PendingOutboundFrameEntity.FRAME_KIND_RECEIPT
 
         fun uuid(seed: Int) = ByteArray(16) { (seed * 16 + it).toByte() }
         fun inboundId(seed: Int) = MessageIds.inbound(uuid(seed))

@@ -54,11 +54,11 @@ class FrameSizeLimitTest {
         val largestPayload = RatchetEncryptAndSend.MAX_FRAME_BYTES - overhead
 
         assertEquals(RatchetEncryptAndSend.MAX_FRAME_BYTES, send(ByteArray(largestPayload)).wireBytes.size)
-        assertEquals(2, db.pendingOutboundFrameDao().getAllHeadersBlocking().size)
+        assertEquals(2, db.pendingOutboundFrameDao().getHeadersBlocking(contactId).size)
         assertEquals(2, db.contactDao().getById(contactId)!!.ns)
 
         assertThrows(FrameTooLarge::class.java) { runBlocking { send(ByteArray(largestPayload + 1)) } }
-        assertEquals(2, db.pendingOutboundFrameDao().getAllHeadersBlocking().size)
+        assertEquals(2, db.pendingOutboundFrameDao().getHeadersBlocking(contactId).size)
         assertEquals("the send chain did not advance", 2, db.contactDao().getById(contactId)!!.ns)
     }
 
@@ -66,7 +66,7 @@ class FrameSizeLimitTest {
     fun aFullRecording_fitsInOneFrame() = runBlocking {
         val payload = MessagePayload.encodeVoice(20 * 60 * 1000, 0L, ByteArray(com.voicedrop.audio.OpusStreamBuffer.MAX_BYTES))
         send(payload)
-        assertEquals(1, db.pendingOutboundFrameDao().getAllHeadersBlocking().size)
+        assertEquals(1, db.pendingOutboundFrameDao().getHeadersBlocking(contactId).size)
     }
 
     private suspend fun send(payload: ByteArray) = sender.encryptAndSend(contactId, payload) { _, _, _ -> null }

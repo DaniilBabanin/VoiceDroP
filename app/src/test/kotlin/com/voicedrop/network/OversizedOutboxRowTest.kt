@@ -3,6 +3,7 @@ package com.voicedrop.network
 import android.content.Context
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import com.voicedrop.crypto.RatchetSealer
 import com.voicedrop.storage.AppDatabase
 import com.voicedrop.storage.ContactEntity
 import com.voicedrop.storage.PendingOutboundFrameEntity
@@ -49,11 +50,11 @@ class OversizedOutboxRowTest {
 
         val sent = mutableListOf<ByteArray>()
         PendingOutboxReplay(
-            db, wrapMac,
-            transmit = { _, _, bytes -> sent += bytes; true },
+            db, wrapMac, RatchetSealer(db, wrapMac, ByteArray(32)),
+            transmit = { _, bytes -> sent += bytes; Handover.DIRECT },
             clock = { 1_000L },
             eventLog = {}
-        ).replayAll()
+        ).sendDue(contactId, retryDelayMs = 1_000L)
 
         assertEquals(2, sent.size)
         assertArrayEquals(largeFrame, sent[0])
@@ -70,7 +71,8 @@ class OversizedOutboxRowTest {
                 frame_kind = PendingOutboundFrameEntity.FRAME_KIND_DATA,
                 wrapped_frame = wrapped,
                 frame_hmac = hmac,
-                created_at = createdAt
+                created_at = createdAt,
+                session_epoch = 0
             )
         )
     }

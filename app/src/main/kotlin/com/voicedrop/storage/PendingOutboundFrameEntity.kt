@@ -9,11 +9,11 @@ import androidx.room.PrimaryKey
 /**
  * Outbox row: persists an outbound DATA / RECEIPT / RESET frame between commit and authenticated
  * acknowledgement so a crash between "ratchet advanced" and "frame on the wire" is recoverable.
- * Replayed on startup and on `NetworkCallback.onAvailable`. See plan/08-dr/dr3-db-schema-v3.md §7.3
- * and dr11-outbox-and-receipt.md / dr15-reset-retransmit.md for replay policy and give-up caps.
+ * [com.voicedrop.network.OutboxScheduler] decides when it is sent,
+ * [com.voicedrop.network.PendingOutboxReplay] sends it and gives it up.
  *
  * `frame_kind` mirrors the wire `frameKind` byte (overview §7) and is stored unencrypted so the
- * replay loop can apply per-kind retry/give-up caps without unwrapping every row.
+ * outbox can order and expire rows without unwrapping them.
  *
  * The serialized frame itself is wrapped under voicedrop_wrap_v2 + HMAC-bound per DR2 so DB-file
  * exfiltration leaks neither the in-AAD fingerprints / dhPub / chain positions nor the ciphertext.
@@ -52,11 +52,12 @@ data class PendingOutboundFrameEntity(
     /** The row is not sent before this time. 0 = due at once. */
     @ColumnInfo(defaultValue = "0")
     val next_attempt_at: Long = 0L,
-    /** RESET rows only. Null on rows from version 7 whose role is not known yet. */
+    /** RESET rows only. */
     val reset_role: Int? = null,
     /**
      * `contacts.reset_epoch` when the frame was sealed. The peer can no longer open a
-     * DATA or RECEIPT frame from another epoch.
+     * DATA or RECEIPT frame from another epoch. A DATA row of another epoch, also one
+     * without a frame, is encrypted before it is sent.
      */
     @ColumnInfo(defaultValue = "$SESSION_UNKNOWN")
     val session_epoch: Int = SESSION_UNKNOWN,
