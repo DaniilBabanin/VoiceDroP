@@ -55,6 +55,8 @@ class ContactListActivity : AppCompatActivity() {
     private lateinit var recyclerView: RecyclerView
     private lateinit var aeadSoftPrompt: AeadFailureSoftPrompt
     private var aeadBannerPollJob: Job? = null
+    /** The contact the AEAD banner currently names, read by its click listeners at click time. */
+    private var currentAeadPrompt: ContactEntity? = null
 
     // Captured on the main thread in onCreate so the Dispatchers.Default
     // preview-builder doesn't touch the View hierarchy / theme from a worker.
@@ -319,40 +321,58 @@ class ContactListActivity : AppCompatActivity() {
      * DR17.5 W6 — poll AeadFailureSoftPrompt for any contact in [State.ShouldPrompt]
      * state. AeadFailureSoftPrompt.evaluate is suspend (one-shot), not a Flow — we
      * tick every 5s to pick up new threshold crossings without a Room observer.
-     * Tap on the banner dismisses for 24h (per dr14 §6.4).
+     *
+     * One contact at a time: the banner names the first affected one; the next
+     * appears once that one is dismissed or its reset clears the counter. Tapping
+     * the banner opens that contact's history with "Reset secure session" already
+     * open; a separate control dismisses it for 24h (per dr14 §6.4).
+     *
+     * The click listeners are set once, outside the loop, and read [currentAeadPrompt]
+     * at click time rather than a value captured by a given tick's closure — a tick
+     * every 5s must never leave a listener acting on a contact an earlier tick saw,
+     * once a later tick has moved on from it.
      */
     private fun startAeadBannerPolling() {
-        val banner = findViewById<TextView>(R.id.banner_aead_soft_prompt)
+        val banner = findViewById<View>(R.id.banner_aead_soft_prompt)
+        val bannerText = findViewById<TextView>(R.id.banner_aead_soft_prompt_text)
+        val bannerDismiss = findViewById<View>(R.id.banner_aead_soft_prompt_dismiss)
+
+        bannerText.setOnClickListener {
+            val contact = currentAeadPrompt ?: return@setOnClickListener
+            val intent = Intent(this, MessageHistoryActivity::class.java).apply {
+                putExtra(MessageHistoryActivity.EXTRA_CONTACT_ID, contact.id)
+                putExtra(MessageHistoryActivity.EXTRA_CONTACT_NAME, contact.name)
+                putExtra(MessageHistoryActivity.EXTRA_OPEN_RESET_CONFIRM, true)
+                addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            }
+            startActivity(intent)
+        }
+        bannerDismiss.setOnClickListener {
+            val contact = currentAeadPrompt ?: return@setOnClickListener
+            scope.launch {
+                withContext(Dispatchers.IO) { aeadSoftPrompt.dismiss(contact.id) }
+                if (currentAeadPrompt?.id == contact.id) {
+                    currentAeadPrompt = null
+                    banner.visibility = View.GONE
+                }
+            }
+        }
+
         aeadBannerPollJob?.cancel()
         aeadBannerPollJob = scope.launch {
             while (true) {
                 val contacts = try {
                     repository.getAllContacts().first()
                 } catch (_: Exception) { emptyList() }
-                val prompts = withContext(Dispatchers.IO) {
-                    contacts.mapNotNull { c ->
-                        val state = aeadSoftPrompt.evaluate(c.id)
-                        if (state is AeadFailureSoftPrompt.State.ShouldPrompt) c else null
-                    }
+                val prompt = withContext(Dispatchers.IO) {
+                    contacts.firstOrNull { c -> aeadSoftPrompt.evaluate(c.id) is AeadFailureSoftPrompt.State.ShouldPrompt }
                 }
-                if (prompts.isEmpty()) {
+                currentAeadPrompt = prompt
+                if (prompt == null) {
                     banner.visibility = View.GONE
-                    banner.setOnClickListener(null)
                 } else {
                     banner.visibility = View.VISIBLE
-                    banner.text = if (prompts.size == 1) {
-                        getString(R.string.aead_soft_prompt_banner, prompts[0].name)
-                    } else {
-                        getString(R.string.aead_soft_prompt_banner_multi)
-                    }
-                    banner.setOnClickListener {
-                        scope.launch {
-                            withContext(Dispatchers.IO) {
-                                prompts.forEach { aeadSoftPrompt.dismiss(it.id) }
-                            }
-                            banner.visibility = View.GONE
-                        }
-                    }
+                    bannerText.text = getString(R.string.aead_soft_prompt_banner, prompt.name)
                 }
                 delay(5_000L)
             }

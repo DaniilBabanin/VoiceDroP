@@ -19,6 +19,12 @@
             app:titleTextAppearance="@style/TextAppearance.VoiceDrop.Wordmark"/>
 
         <include
+            android:id="@+id/banner_reset_recovery"
+            layout="@layout/banner_reset_recovery"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"/>
+
+        <include
             android:id="@+id/banner_recording"
             layout="@layout/banner_recording"
             android:layout_width="match_parent"

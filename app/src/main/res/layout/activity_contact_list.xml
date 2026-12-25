@@ -18,17 +18,36 @@
             app:title="@string/app_name"
             app:titleTextAppearance="@style/TextAppearance.VoiceDrop.Wordmark"/>
 
-        <TextView
+        <LinearLayout
             android:id="@+id/banner_aead_soft_prompt"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:background="?attr/colorWarningContainer"
-            android:textColor="?attr/colorOnWarningContainer"
-            android:padding="12dp"
+            android:orientation="horizontal"
             android:gravity="center_vertical"
-            android:visibility="gone"
-            android:clickable="true"
-            android:focusable="true"/>
+            android:background="?attr/colorWarningContainer"
+            android:padding="12dp"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/banner_aead_soft_prompt_text"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:textColor="?attr/colorOnWarningContainer"
+                android:clickable="true"
+                android:focusable="true"/>
+
+            <ImageButton
+                android:id="@+id/banner_aead_soft_prompt_dismiss"
+                android:layout_width="36dp"
+                android:layout_height="36dp"
+                android:layout_marginStart="8dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:src="@drawable/ic_close"
+                android:contentDescription="@string/aead_soft_prompt_dismiss"
+                app:tint="?attr/colorOnWarningContainer"/>
+
+        </LinearLayout>
 
         <include
             android:id="@+id/banner_recording"

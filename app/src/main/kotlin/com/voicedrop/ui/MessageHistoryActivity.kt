@@ -19,6 +19,7 @@ import com.google.crypto.tink.subtle.X25519
 import com.voicedrop.R
 import com.voicedrop.audio.PeakExtractor
 import com.voicedrop.audio.VoiceMessageShare
+import com.voicedrop.crypto.AeadFailureSoftPrompt
 import com.voicedrop.crypto.Bootstrap
 import com.voicedrop.crypto.KeyManager
 import com.voicedrop.crypto.ResetReceive
@@ -50,6 +51,10 @@ class MessageHistoryActivity : AppCompatActivity() {
     // KeyManager.getPublicKeyBytes hits SharedPreferences. Only mutated from `scope`,
     // which is Main-confined, so no synchronisation required.
     private var cachedMyIdPub: ByteArray? = null
+
+    // Guards showResetSessionConfirm against stacking a second dialog — see
+    // maybeOpenResetConfirmFromIntent.
+    private var resetSessionConfirmDialog: AlertDialog? = null
 
     // Visible-window waveform backfill for legacy rows (peaks null). A single
     // worker drains [peakRequests] serially so we never thrash CPU even when the
@@ -204,6 +209,39 @@ class MessageHistoryActivity : AppCompatActivity() {
 
         val playbackBannerRoot = findViewById<View>(R.id.banner_playback)
         PlaybackBanner(playbackBannerRoot, repository, scope).bind()
+
+        val resetRecoveryBannerRoot = findViewById<View>(R.id.banner_reset_recovery)
+        ResetRecoveryBanner(
+            rootView = resetRecoveryBannerRoot,
+            repository = repository,
+            outboxDao = db.pendingOutboundFrameDao(),
+            contactId = contactId,
+            scope = scope,
+            onRepair = ::showRepairConfirm,
+        ).start()
+
+        maybeOpenResetConfirmFromIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        maybeOpenResetConfirmFromIntent(intent)
+    }
+
+    /**
+     * The contact-list AEAD banner opens this screen with [EXTRA_OPEN_RESET_CONFIRM] to
+     * pre-open "Reset secure session" (§5 "Controls"). Consumed here, from whichever
+     * intent is current, so a later rotation or a plain return to this screen never
+     * re-shows it. [FLAG_ACTIVITY_SINGLE_TOP] on the caller's side plus
+     * [showResetSessionConfirm]'s own already-showing guard means repeated taps neither
+     * stack a second screen nor a second dialog.
+     */
+    private fun maybeOpenResetConfirmFromIntent(intent: Intent) {
+        if (intent.getBooleanExtra(EXTRA_OPEN_RESET_CONFIRM, false)) {
+            intent.removeExtra(EXTRA_OPEN_RESET_CONFIRM)
+            showResetSessionConfirm()
+        }
     }
 
     /**
@@ -357,7 +395,10 @@ class MessageHistoryActivity : AppCompatActivity() {
      * until the peer answers.
      */
     private fun showResetSessionConfirm() {
-        AlertDialog.Builder(this)
+        // A second tap (e.g. via EXTRA_OPEN_RESET_CONFIRM while this one is still up)
+        // must not stack a second dialog on top of it.
+        if (resetSessionConfirmDialog?.isShowing == true) return
+        resetSessionConfirmDialog = AlertDialog.Builder(this)
             .setTitle(R.string.reset_secure_session)
             .setMessage(R.string.reset_secure_session_description)
             .setPositiveButton(R.string.reset_secure_session) { _, _ -> runManualReset() }
@@ -425,7 +466,13 @@ class MessageHistoryActivity : AppCompatActivity() {
                         }
                     }
                 )
-                resetReceive.manualResetInitiate(contactId)
+                val result = resetReceive.manualResetInitiate(contactId)
+                if (result == ResetReceive.Outcome.InitiatedReset) {
+                    // Otherwise the AEAD soft-prompt banner (dr14 §6.4) would come right
+                    // back: a reset does not itself clear consecutive_aead_failures.
+                    AeadFailureSoftPrompt(db).dismiss(contactId)
+                }
+                result
             }
             val msg = when (outcome) {
                 ResetReceive.Outcome.InitiatedReset -> R.string.reset_initiated
@@ -510,6 +557,8 @@ class MessageHistoryActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_CONTACT_ID = "contact_id"
         const val EXTRA_CONTACT_NAME = "contact_name"
+        /** Set by the contact-list AEAD banner to pre-open "Reset secure session". */
+        const val EXTRA_OPEN_RESET_CONFIRM = "open_reset_confirm"
 
         private val AUTO_DELETE_OPTIONS = longArrayOf(
             0L,
