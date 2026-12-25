@@ -397,3 +397,134 @@ describe('a frame and its pending count are written together, not as two separat
     expect(transactionCalls).toBe(1);
   });
 });
+
+describe('a single /ack can name more frames than storage.delete() accepts at once', () => {
+  // storage.delete() "supports up to 128 keys at a time" (Cloudflare docs, read
+  // 2026-12-25). A mailbox holds up to PENDING_CAP (200) frames, and with small
+  // frames (e.g. receipts) all 200 fit on one /pull page — so a real client can name
+  // all 200 in one /ack request. The local test runtime does not itself enforce the
+  // 128-key limit (confirmed separately against storage.delete() directly), so the
+  // functional test below cannot go red on that enforcement by itself; the second
+  // test checks the actual batching structurally instead.
+  it('acknowledges all 200 frames of a full mailbox in one request', async () => {
+    const room = new TestRoom();
+    await room.withStorage(async (storage) => {
+      for (let i = 0; i < PENDING_CAP; i++) {
+        const id = i.toString(16).padStart(4, '0');
+        await storage.put(`relay:${room.recipientFp}:${id}`, { d: 'AA==', t: Date.now() });
+      }
+    });
+
+    const { ids, next } = await room.pull();
+    expect(next).toBeUndefined(); // small enough that it all came back on one page
+    expect(ids).toHaveLength(PENDING_CAP);
+
+    const ackResponse = await room.ack(ids);
+    expect(ackResponse.status).toBe(200);
+    expect((await room.pull()).ids).toEqual([]); // every one of the 200 is gone
+    expect((await room.upload(bytes(1))).status).toBe(200); // capacity freed, count is 0
+  });
+
+  it('deletes in batches of at most 128 keys, all counted, inside one transaction', async () => {
+    const room = new TestRoom();
+    await room.withStorage(async (storage) => {
+      for (let i = 0; i < PENDING_CAP; i++) {
+        const id = i.toString(16).padStart(4, '0');
+        await storage.put(`relay:${room.recipientFp}:${id}`, { d: 'AA==', t: Date.now() });
+      }
+    });
+    const { ids } = await room.pull();
+
+    const deleteCallSizes: number[] = [];
+    let transactionCalls = 0;
+    await room.withStorage(async (storage) => {
+      const realTransaction = storage.transaction.bind(storage);
+      vi.spyOn(storage, 'transaction').mockImplementation((closure: (txn: unknown) => unknown) => {
+        transactionCalls++;
+        const realDelete = storage.delete.bind(storage);
+        const deleteSpy = vi.spyOn(storage, 'delete').mockImplementation((keys: unknown) => {
+          deleteCallSizes.push((keys as string[]).length);
+          return (realDelete as (k: unknown) => unknown)(keys);
+        });
+        return realTransaction(closure as never).finally(() => deleteSpy.mockRestore());
+      });
+    });
+
+    await room.ack(ids);
+
+    expect(transactionCalls).toBe(1); // one crash-safe unit, however many batches inside
+    expect(deleteCallSizes.length).toBeGreaterThan(1); // 200 keys needs more than one call
+    for (const size of deleteCallSizes) expect(size).toBeLessThanOrEqual(128);
+    expect(deleteCallSizes.reduce((a, b) => a + b, 0)).toBe(PENDING_CAP);
+  });
+
+  it('a repeated id in the request is only ever deleted, and counted, once', async () => {
+    const room = new TestRoom();
+    // Fillers go in before the first real upload, same reason as the pre-existing cap
+    // test above: the count is cached on first touch, so seeding storage behind its
+    // back afterwards would leave that cache stale.
+    const fillers = PENDING_CAP - 1;
+    await room.withStorage(async (storage) => {
+      for (let i = 0; i < fillers; i++) {
+        await storage.put(`relay:${room.recipientFp}:filler${i.toString(16).padStart(4, '0')}`, {
+          d: 'AA==', t: Date.now(),
+        });
+      }
+    });
+    // First touch: reconciles to the 199 fillers above, then this fills the last slot.
+    expect((await room.upload(bytes(1))).status).toBe(200);
+    const { ids } = await room.pull();
+    const realId = ids.find((id) => !id.startsWith('filler'))!;
+
+    await room.ack([realId, realId, realId]); // the same id three times in one request
+
+    // Count correctness: exactly one slot freed, not three — the next upload takes the
+    // mailbox right back to the cap, and the one after that is refused.
+    expect((await room.upload(bytes(2))).status).toBe(200);
+    expect((await room.upload(bytes(3))).status).toBe(429);
+  });
+
+  it('never passes a repeated id to delete() more than once', async () => {
+    // The functional test above cannot tell a dedup bug from a correct implementation
+    // on this engine: storage.delete() was found (separately) to already collapse
+    // repeated keys within one call to a single deletion, so a once-per-id count would
+    // come out right either way. This checks the actual input to delete() instead.
+    const room = new TestRoom();
+    await room.upload(bytes(1));
+    const { ids } = await room.pull();
+    const [id] = ids;
+
+    const deleteCallKeys: string[][] = [];
+    await room.withStorage(async (storage) => {
+      const realDelete = storage.delete.bind(storage);
+      vi.spyOn(storage, 'delete').mockImplementation((keys: unknown) => {
+        deleteCallKeys.push(keys as string[]);
+        return (realDelete as (k: unknown) => unknown)(keys);
+      });
+    });
+
+    await room.ack([id, id, id]);
+
+    const allKeysPassed = deleteCallKeys.flat();
+    expect(allKeysPassed).toEqual([...new Set(allKeysPassed)]); // no duplicates anywhere
+  });
+
+  it('leaves ids past a generous per-request cap pending, instead of erroring', async () => {
+    const room = new TestRoom();
+    const MAX_ACK_IDS_PER_REQUEST = 1000; // mirrors src/index.ts
+    await room.withStorage(async (storage) => {
+      await storage.put(`relay:${room.recipientFp}:aaaa`, { d: 'AA==', t: Date.now() }); // within the cap
+      await storage.put(`relay:${room.recipientFp}:bbbb`, { d: 'AA==', t: Date.now() }); // past it
+    });
+
+    const fillerIds = Array.from({ length: MAX_ACK_IDS_PER_REQUEST - 1 }, (_, i) =>
+      i.toString(16).padStart(8, '0')); // valid shape, no matching frame
+    const submitted = ['aaaa', ...fillerIds, 'bbbb']; // 'bbbb' lands just past the cap
+
+    const ackResponse = await room.ack(submitted);
+    expect(ackResponse.status).toBe(200); // never rejected for being long
+
+    const { ids } = await room.pull();
+    expect(ids).toEqual(['bbbb']); // left pending: delivered again, not an error
+  });
+});

@@ -165,6 +165,18 @@ const MAX_SOCKETS_PER_ROOM = 32;
 // `cursor`, which is always an id that was actually returned by a previous /pull.
 const RELAY_ID_RE = /^[0-9a-f-]{1,64}$/;
 
+// storage.delete() "supports up to 128 keys at a time" (Cloudflare docs, read
+// 2026-12-25) — a mailbox can hold MAX_PENDING_PER_RECIPIENT (200) frames, and with
+// small frames one /pull page, and so one /ack request, can name all of them at once.
+const DELETE_BATCH_SIZE = 128;
+
+// A soft cap on how many ids one /ack request is processed for — well above
+// MAX_PENDING_PER_RECIPIENT, so no real client is ever affected, but enough to stop an
+// oversized or malicious list from keeping the room busy. Not a 400: ids past this
+// count are simply left pending and are delivered again on a later pull, the same as
+// any other id this request does not happen to name.
+const MAX_ACK_IDS_PER_REQUEST = 1000;
+
 // Resumable alarm sweep: when a chunk stops short of the end of the room's mailbox
 // (bounded the same way as a /pull page, by PAGE_BYTE_BUDGET), this carries where to
 // resume. Cleared once a pass reaches the end. Whether to re-arm the periodic sweep at
@@ -292,9 +304,13 @@ export class SignalingRoom implements DurableObject {
       if (!Array.isArray(ids)) {
         return new Response('Bad Request', { status: 400 });
       }
-      const keys = ids
-        .filter((id): id is string => typeof id === 'string' && RELAY_ID_RE.test(id))
-        .map((id) => `relay:${recipientFp}:${id}`);
+      // Deduped before the cap below, so a repeated id in the request counts against
+      // it once, and — since each id then appears at most once in `keys` — can only
+      // ever be deleted (and counted as deleted) once.
+      const uniqueIds = [...new Set(
+        ids.filter((id): id is string => typeof id === 'string' && RELAY_ID_RE.test(id))
+      )].slice(0, MAX_ACK_IDS_PER_REQUEST);
+      const keys = uniqueIds.map((id) => `relay:${recipientFp}:${id}`);
       // Seed/cache the count before deleting anything below, so it is not re-derived
       // (by pendingCount's own fallback) from storage that has already lost the
       // entries this is about to remove.
@@ -302,8 +318,13 @@ export class SignalingRoom implements DurableObject {
       // The delete and the count adjustment are one transaction: a crash between two
       // separately awaited writes could leave the count permanently wrong (see
       // pendingCount/adjustPendingCount) even though neither write alone can fail.
+      // delete() takes at most DELETE_BATCH_SIZE keys per call, so a mailbox-sized ack
+      // is split into batches here — all still inside the one transaction.
       const remaining = await this.state.storage.transaction(async () => {
-        const deleted = keys.length > 0 ? await this.state.storage.delete(keys) : 0;
+        let deleted = 0;
+        for (let i = 0; i < keys.length; i += DELETE_BATCH_SIZE) {
+          deleted += await this.state.storage.delete(keys.slice(i, i + DELETE_BATCH_SIZE));
+        }
         return deleted > 0 ? this.adjustPendingCount(recipientFp, -deleted) : null;
       });
       if (remaining !== null && remaining > 0) {
