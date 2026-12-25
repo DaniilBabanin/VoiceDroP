@@ -531,7 +531,7 @@ class ConnectionManager(
             signalingClients[contactId]?.let { it.authToken ?: it.ensureFreshToken() }
 
         override suspend fun tokenAfterRejection(rejected: String): String? =
-            signalingClients[contactId]?.ensureFreshToken()
+            tokenToRetryWith(signalingClients[contactId], rejected)
     }
 
     private fun relayMailbox(contactId: String) = RelayMailbox(
@@ -552,4 +552,16 @@ class ConnectionManager(
         private const val MAX_INBOUND_CONNECTIONS = 32
         private const val INBOUND_READ_IDLE_TIMEOUT_MS = 60_000
     }
+}
+
+/**
+ * The token to retry a relay call with after the relay refused [rejected]. If [client]
+ * already holds a different token — refreshed by a concurrent caller, or just issued
+ * since [rejected] was read — that one is handed back directly, with no extra refresh:
+ * only a client still showing exactly [rejected] needs one. Top-level and internal so
+ * it is testable against a real SignalingClient without building a ConnectionManager.
+ */
+internal suspend fun tokenToRetryWith(client: SignalingClient?, rejected: String): String? {
+    val current = client?.authToken
+    return if (current != null && current != rejected) current else client?.ensureFreshToken()
 }

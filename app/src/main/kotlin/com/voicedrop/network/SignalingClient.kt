@@ -55,11 +55,23 @@ class SignalingClient(
     private val workerUrl: String,
     private val ownFingerprint: String,
     private val keyManager: IdentityKeys,
+    /** Injectable for tests; production always uses the real clock. */
+    private val clock: () -> Long = System::currentTimeMillis,
 ) {
 
-    @Volatile var authToken: String? = null
-        private set
+    @Volatile private var rawAuthToken: String? = null
+    @Volatile private var tokenExpiresAt: Long = 0L
+    // Guards tokenWaiter: both ensureFreshToken (any thread that calls it) and
+    // onMessage (the OkHttp WebSocket thread) read and clear it, and a concurrent
+    // caller must see the same in-flight waiter rather than each starting its own
+    // auth_request. The critical sections here never suspend, so a plain lock is fine.
+    private val tokenRefreshLock = Any()
     @Volatile private var tokenWaiter: CompletableDeferred<String?>? = null
+
+    /** The token the relay last issued, or null if there was never one or it is at or
+     *  past expiry (with a safety margin) — callers fall back to [ensureFreshToken]. */
+    val authToken: String?
+        get() = rawAuthToken?.takeIf { clock() < tokenExpiresAt - TOKEN_EXPIRY_MARGIN_MS }
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -113,8 +125,12 @@ class SignalingClient(
                 when (sig) {
                     is Signal.AuthChallenge -> handleAuthChallenge(sig)
                     is Signal.AuthToken -> {
-                        authToken = sig.token
-                        tokenWaiter?.complete(sig.token); tokenWaiter = null
+                        rawAuthToken = sig.token
+                        tokenExpiresAt = sig.expiresAt
+                        synchronized(tokenRefreshLock) {
+                            tokenWaiter?.complete(sig.token)
+                            tokenWaiter = null
+                        }
                         pendingHello?.let { hello ->
                             pendingHello = null
                             Log.i(TAG, "auth complete — sending hello")
@@ -183,16 +199,26 @@ class SignalingClient(
         }
     }
 
-    /** Force a fresh token: re-run the handshake and await the next auth_token (or null on timeout). */
+    /**
+     * Force a fresh token: re-run the handshake and await the next auth_token (or null
+     * on timeout). Concurrent callers share one in-flight refresh rather than each
+     * replacing the other's wait and firing its own auth_request.
+     */
     suspend fun ensureFreshToken(timeoutMs: Long = 5_000): String? {
-        val waiter = CompletableDeferred<String?>()
-        tokenWaiter = waiter
-        send(Signal.AuthRequest(identityPub = keyManager.getPublicKeyBase64()))
-        return try {
-            kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { waiter.await() }
-        } finally {
-            if (tokenWaiter === waiter) tokenWaiter = null
+        val waiter = synchronized(tokenRefreshLock) {
+            tokenWaiter ?: CompletableDeferred<String?>().also {
+                tokenWaiter = it
+                send(Signal.AuthRequest(identityPub = keyManager.getPublicKeyBase64()))
+            }
         }
+        val result = kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { waiter.await() }
+        if (result == null) {
+            // Only the caller whose wait this still is clears it — a later caller must
+            // still be able to start a new refresh, but one that is also sharing this
+            // same wait (a longer timeout, say) is left to resolve or time out on its own.
+            synchronized(tokenRefreshLock) { if (tokenWaiter === waiter) tokenWaiter = null }
+        }
+        return result
     }
 
     private fun parseSignal(text: String): Signal? {
@@ -217,5 +243,12 @@ class SignalingClient(
     companion object {
         private const val TAG = "VoiceDrop/Signaling"
         private const val SIGNAL_BUFFER = 256
+
+        /** The Worker mints tokens good for 24h (auth.ts TOKEN_TTL_MS). Treat one as
+         *  missing this long before it actually expires, so a caller never starts a
+         *  call with a token the relay is about to refuse. Reasoned, not measured,
+         *  2026-12-25: generous next to a 24h lifetime, small next to how often a
+         *  contact is actually reached. */
+        const val TOKEN_EXPIRY_MARGIN_MS = 60_000L
     }
 }
