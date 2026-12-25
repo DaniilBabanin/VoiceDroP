@@ -79,20 +79,32 @@ class MessageHistoryActivity : AppCompatActivity() {
         supportActionBar?.setDisplayHomeAsUpEnabled(true)
         toolbar.setNavigationOnClickListener { finish() }
 
-        adapter = MessageAdapter { message ->
-            scope.launch {
-                val file = VoiceMessageShare.prepare(this@MessageHistoryActivity, message.uuid)
-                if (file == null) {
-                    Toast.makeText(
-                        this@MessageHistoryActivity,
-                        R.string.share_unavailable,
-                        Toast.LENGTH_SHORT
-                    ).show()
-                } else {
-                    VoiceMessageShare.share(this@MessageHistoryActivity, file)
+        adapter = MessageAdapter(
+            onShareRequest = { message ->
+                scope.launch {
+                    val file = VoiceMessageShare.prepare(this@MessageHistoryActivity, message.uuid)
+                    if (file == null) {
+                        Toast.makeText(
+                            this@MessageHistoryActivity,
+                            R.string.share_unavailable,
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    } else {
+                        VoiceMessageShare.share(this@MessageHistoryActivity, file)
+                    }
                 }
-            }
-        }
+            },
+            onRetryRequest = { message ->
+                scope.launch {
+                    val queued = withContext(Dispatchers.IO) {
+                        ManualRetry.retry(AppDatabase.getInstance(this@MessageHistoryActivity), message.uuid)
+                    }
+                    if (queued) {
+                        startForegroundService(VoiceDropService.flushOutboxIntent(this@MessageHistoryActivity))
+                    }
+                }
+            },
+        )
 
         val recyclerView = findViewById<RecyclerView>(R.id.recycler_messages)
         val layoutManager = LinearLayoutManager(this).apply { stackFromEnd = true }

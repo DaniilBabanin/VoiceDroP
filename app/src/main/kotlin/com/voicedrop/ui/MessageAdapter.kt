@@ -25,7 +25,8 @@ import com.voicedrop.storage.TransportType
 import java.io.File
 
 class MessageAdapter(
-    private val onShareRequest: (MessageEntity) -> Unit = {}
+    private val onShareRequest: (MessageEntity) -> Unit = {},
+    private val onRetryRequest: (MessageEntity) -> Unit = {}
 ) : ListAdapter<MessageEntity, MessageAdapter.ViewHolder>(DIFF_CALLBACK) {
 
     private var playingUuid: String? = null
@@ -81,7 +82,7 @@ class MessageAdapter(
     override fun onBindViewHolder(holder: ViewHolder, position: Int) {
         val item = getItem(position)
         val isPlaying = playingUuid == item.uuid
-        holder.bind(item, isPlaying, if (isPlaying) playingProgress else 0f, onShareRequest)
+        holder.bind(item, isPlaying, if (isPlaying) playingProgress else 0f, onShareRequest, onRetryRequest)
     }
 
     class ViewHolder(view: View) : RecyclerView.ViewHolder(view) {
@@ -89,6 +90,7 @@ class MessageAdapter(
         private val durationText: TextView = view.findViewById(R.id.durationText)
         private val infoText: TextView = view.findViewById(R.id.infoText)
         private val playButton: ImageButton = view.findViewById(R.id.playButton)
+        private val retryButton: ImageButton = view.findViewById(R.id.retryButton)
         private val waveformView: WaveformView = view.findViewById(R.id.waveform_view)
 
         fun setProgress(progress: Float) {
@@ -100,6 +102,7 @@ class MessageAdapter(
             isPlaying: Boolean,
             progress: Float,
             onShareRequest: (MessageEntity) -> Unit,
+            onRetryRequest: (MessageEntity) -> Unit,
         ) {
             val ctx = itemView.context
             val isOutbound = message.direction == MessageEntity.DIRECTION_OUTBOUND
@@ -161,6 +164,15 @@ class MessageAdapter(
             card.setOnLongClickListener {
                 if (canPlay) { onShareRequest(message); true } else false
             }
+
+            // Hidden on every row but a retryable one; set unconditionally so a
+            // recycled holder never carries a stale listener for the wrong message.
+            retryButton.visibility = if (ManualRetry.isEligible(message, System.currentTimeMillis())) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
+            retryButton.setOnClickListener { onRetryRequest(message) }
         }
 
         private fun formatDuration(ms: Int): String {

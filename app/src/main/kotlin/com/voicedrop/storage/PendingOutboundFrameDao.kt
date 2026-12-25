@@ -3,6 +3,7 @@ package com.voicedrop.storage
 import androidx.room.Dao
 import androidx.room.Delete
 import androidx.room.Insert
+import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Update
 
@@ -22,6 +23,13 @@ interface PendingOutboundFrameDao {
 
     @Insert
     fun insertBlocking(row: PendingOutboundFrameEntity)
+
+    /**
+     * Manual retry re-queues the message's own frame UUID ([com.voicedrop.ui.ManualRetry]).
+     * A leftover row from an earlier retry of the same message is left in place.
+     */
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    fun insertRetryBlocking(row: PendingOutboundFrameEntity)
 
     @Update
     suspend fun update(row: PendingOutboundFrameEntity)

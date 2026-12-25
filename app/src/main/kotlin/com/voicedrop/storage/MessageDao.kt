@@ -55,6 +55,13 @@ interface MessageDao {
     )
     fun markTooLargeBlocking(uuid: String): Int
 
+    /** [com.voicedrop.ui.ManualRetry] queued the message again; show it as sending, as at first send. */
+    @Query(
+        "UPDATE messages SET state = ${MessageEntity.STATE_SENT}, " +
+            "delivery_state = ${MessageEntity.DELIVERY_PENDING} WHERE uuid = :uuid"
+    )
+    fun markSendingBlocking(uuid: String): Int
+
     /**
      * Played-receipt (spec `16-played-receipt.md` §2). The guards keep a peer from
      * changing inbound rows, messages sent to someone else, or a deleted or never sent

@@ -54,6 +54,17 @@
                     android:textAppearance="?attr/textAppearanceBodyLarge"
                     android:textFontWeight="600"/>
 
+                <ImageButton
+                    android:id="@+id/retryButton"
+                    android:layout_width="32dp"
+                    android:layout_height="32dp"
+                    android:layout_marginStart="4dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:src="@drawable/ic_retry"
+                    android:contentDescription="@string/action_retry_send"
+                    android:scaleType="center"
+                    android:visibility="gone"/>
+
             </LinearLayout>
 
             <TextView

@@ -44,6 +44,15 @@ class MessageDisplayDiffTest {
         assertFalse(MessageAdapter.DIFF_CALLBACK.areContentsTheSame(gaveUp, tooLarge))
     }
 
+    @Test
+    fun `manual retry queueing the row again rebinds, so the retry button hides`() {
+        val failed = message(MessageEntity.DELIVERY_GAVE_UP).copy(state = MessageEntity.STATE_SENT)
+        // ManualRetry.retry's markSendingBlocking: delivery_state back to PENDING, state stays SENT.
+        val sending = failed.copy(delivery_state = MessageEntity.DELIVERY_PENDING)
+
+        assertFalse(MessageAdapter.DIFF_CALLBACK.areContentsTheSame(failed, sending))
+    }
+
     private fun contactRow(previewDescription: CharSequence?) = ContactRowUiState(
         id = "c",
         name = "Name",
