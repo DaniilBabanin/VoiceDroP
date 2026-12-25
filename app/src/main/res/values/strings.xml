@@ -29,8 +29,10 @@
     <string name="verification_with_peer_title">Verify pairing with %1$s</string>
     <string name="qr_pair_helper_text">Have the other device scan this code. Then switch to “Scan” and read their code to compare verification emojis.</string>
     <string name="cancel">Cancel</string>
-    <string name="connection_ok">Server reachable</string>
-    <string name="connection_failed">Connection failed — server not reachable</string>
+    <string name="connection_ok">Worker reachable</string>
+    <string name="connection_failed">Could not reach that address — check the URL and your connection</string>
+    <string name="connection_failed_wrong_path">No signaling route at that path — the URL should end in /signal</string>
+    <string name="connection_failed_not_worker">Unexpected response (HTTP %1$d) — this does not look like a VoiceDrop relay</string>
     <string name="url_saved">URL saved</string>
     <string name="open_settings">Open Settings</string>
     <string name="pair_blocked_no_url_title">Signaling server not configured</string>

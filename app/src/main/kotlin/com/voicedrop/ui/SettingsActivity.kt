@@ -14,12 +14,14 @@ import com.google.android.material.textfield.TextInputEditText
 import com.mikepenz.aboutlibraries.LibsBuilder
 import com.voicedrop.R
 import com.voicedrop.crypto.KeyManager
+import com.voicedrop.network.ConnectionTester
 import com.voicedrop.service.VoiceDropService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
 
 class SettingsActivity : AppCompatActivity() {
 
@@ -111,24 +113,23 @@ class SettingsActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
             scope.launch(Dispatchers.IO) {
-                // Any HTTP response (even 404 from an unmatched route) proves the
-                // worker is reachable. We only differentiate transport failures
-                // (DNS, timeout, TLS) — those land in the catch block.
-                val reachable = try {
-                    val testUrl = url.replace("wss://", "https://").replace("ws://", "http://")
-                    val connection = java.net.URL(testUrl).openConnection() as java.net.HttpURLConnection
-                    connection.connectTimeout = 5000
-                    connection.readTimeout = 5000
-                    connection.responseCode
-                    true
-                } catch (e: Exception) {
-                    Log.w(TAG, "test connection failed: ${e.message}")
-                    false
+                val result = ConnectionTester(OkHttpClient()).test(url)
+                if (result !is ConnectionTester.Result.Reachable) {
+                    Log.w(TAG, "test connection failed: $result")
                 }
                 scope.launch(Dispatchers.Main) {
-                    val msg = if (reachable) getString(R.string.connection_ok)
-                              else getString(R.string.connection_failed)
-                    Toast.makeText(this@SettingsActivity, msg, Toast.LENGTH_SHORT).show()
+                    val msg = when (result) {
+                        is ConnectionTester.Result.Reachable -> getString(R.string.connection_ok)
+                        is ConnectionTester.Result.WrongPath ->
+                            getString(R.string.connection_failed_wrong_path)
+                        is ConnectionTester.Result.UnexpectedServer ->
+                            getString(R.string.connection_failed_not_worker, result.httpCode)
+                        is ConnectionTester.Result.Unreachable ->
+                            getString(R.string.connection_failed)
+                        is ConnectionTester.Result.InvalidUrl ->
+                            getString(R.string.connection_failed)
+                    }
+                    Toast.makeText(this@SettingsActivity, msg, Toast.LENGTH_LONG).show()
                 }
             }
         }
