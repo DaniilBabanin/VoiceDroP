@@ -26,15 +26,25 @@ import java.util.concurrent.Callable
  * Outbound (manual): [manualResetInitiate] wipes ratchet state, bootstraps a new
  * `RK_0` via [Bootstrap.deriveResetRootKey], generates a fresh `dhs` ephemeral
  * (Bob-role only), persists `reset_nonce` + `expecting_ack=true`, and INSERTs a
- * RESET row into `pending_outbound_frames` — all inside one transaction. The
- * [dr15] retransmit loop owns redelivery.
+ * RESET row into `pending_outbound_frames` — all inside one transaction.
+ *
+ * How a reset survives loss (2026-12-25). Both frames stay in the outbox, which sends
+ * them again until they are answered:
+ *   - The request stays until the reply arrives. Only the side that asked waits
+ *     (`expecting_ack`); the side that accepts may send at once.
+ *   - The reply stays until the peer sends DATA in the new session. A RECEIPT is not
+ *     enough: it can be sent before the reply was processed. So that this does not
+ *     depend on the user, the lower fingerprint greets with HELLO and the higher one
+ *     answers it ([RatchetDecryptAndPersist]).
+ *   - Until then the peer may still need the prekey from before this reset, so it does
+ *     not expire.
+ *   - If both sides ask at once, the request of the lower fingerprint wins.
+ * Queued messages are encrypted again for the new session, see
+ * [com.voicedrop.network.PendingOutboxReplay].
  *
  * Identity-shared-secret retrieval is indirected via [idSharedSecretFor] so this
  * class stays decoupled from `AndroidKeyStore`. Production passes a lambda that
  * computes `X25519(idPriv, peerIdPub)` via [KeyManager]; tests inject a fixture.
- *
- * Not wired into [com.voicedrop.network] dispatch yet — that lives in the
- * v2 cutover of `ConnectionManager.processFrame`. See [dr13-reset-receive.md].
  */
 class ResetReceive(
     private val db: AppDatabase,
@@ -55,15 +65,19 @@ class ResetReceive(
         }
     }
 
+    private val sealer = RatchetSealer(db, wrapMac, ownFingerprint32)
+
     /** Result of [onResetFrame] / [manualResetInitiate]. Caller maps to UI banners + telemetry. */
     sealed class Outcome {
-        /** Inbound `R_in > contact.R`: ratchet wiped, RK_0 rebootstrapped, ack=1 enqueued if needed. */
+        /** A request we had not seen: ratchet wiped, RK_0 rebootstrapped, ack=1 enqueued. */
         object FreshReset : Outcome()
         /** Inbound `R_in == contact.R` && expecting_ack && ack==1: peer acked our init; expecting_ack cleared. */
         object Acknowledged : Outcome()
-        /** Inbound `R_in == contact.R`: helpers ran, ack=1 enqueued (initiator retransmit OR concurrent init). */
+        /** The request we already accepted, again: our reply is due again. */
         object Reacked : Outcome()
-        /** Inbound `R_in == contact.R` && !expecting_ack && ack==1: dup ack-of-ack; no-op. */
+        /** Both sides asked for the same epoch, and our request wins: the peer will accept it. */
+        object KeptOwnReset : Outcome()
+        /** Inbound `R_in == contact.R` && !expecting_ack && ack==1: a reply we already have; no-op. */
         object DuplicateAck : Outcome()
         /** Inbound `R_in < contact.R`: replay or stale; ratchet untouched. */
         object Replayed : Outcome()
@@ -79,7 +93,7 @@ class ResetReceive(
         object PostResetEphRejected : Outcome()
         /** 4-fresh-R-per-24h cap hit: 7d budget-exhausted window set; ratchet bump refused. */
         object InboundRateLimited : Outcome()
-        /** Successful manual initiation: ratchet wiped, RK_0 rebootstrapped, RESET enqueued. */
+        /** Our request is queued: a new one, or the one that still waits for its reply. */
         object InitiatedReset : Outcome()
         /** Manual initiation refused because the budget-exhausted window is active. */
         object InitiationRefusedBudget : Outcome()
@@ -112,13 +126,17 @@ class ResetReceive(
      * Trigger a manual reset (user-initiated retry button per §6.4). Atomic:
      * wipe ratchet, bootstrap new `RK_0`, generate post-reset ephemeral if Bob,
      * persist `reset_nonce` + `expecting_ack=true`, INSERT outbound RESET row.
+     *
+     * While an earlier request still waits for its reply, that one is sent again. A new
+     * epoch would only throw away what the peer may already have accepted.
+     * [forceNewEpoch] is for a session state that is damaged and cannot be waited for.
      */
-    suspend fun manualResetInitiate(contactId: String): Outcome {
+    suspend fun manualResetInitiate(contactId: String, forceNewEpoch: Boolean = false): Outcome {
         val idShared = idSharedSecretFor(contactId)
         return try {
             ContactMutexRegistry.forContact(contactId).withLock {
                 withContext(Dispatchers.IO) {
-                    db.runInTransaction(Callable { initInsideTxn(contactId, idShared) })
+                    db.runInTransaction(Callable { initInsideTxn(contactId, idShared, forceNewEpoch) })
                 }
             }
         } finally {
@@ -152,60 +170,15 @@ class ResetReceive(
             return Outcome.JumpAheadCapped
         }
 
-        // §3.2 §6.5 — AEAD fallback: active prekey row, then previous (if non-expired).
-        val prekeySSActive = loadActivePrekeySS(contactId)
-        var prekeySSUsed: ByteArray? = null
-        var prekeySSPrev: ByteArray? = null
-        var kResetActive: ByteArray? = null
-        var kResetPrev: ByteArray? = null
-
-        val plaintext: ResetCrypto.Plaintext = try {
-            kResetActive = ResetCrypto.deriveKReset(
-                idShared, prekeySSActive, frame.senderFp, frame.recipFp, resetNonce, rIn
-            )
-            when (val out = ResetCrypto.decrypt(frame, kResetActive)) {
-                is ResetCrypto.DecodeOutcome.Ok -> {
-                    prekeySSUsed = prekeySSActive.copyOf()
-                    out.plaintext
-                }
-                is ResetCrypto.DecodeOutcome.AeadFailure -> {
-                    // Fall back to previous (if non-expired).
-                    prekeySSPrev = loadPreviousPrekeySS(contactId, now)
-                    if (prekeySSPrev == null) {
-                        eventLog("reset.dropped aead_failure_no_previous R_in=$rIn")
-                        return Outcome.AeadFailure
-                    }
-                    kResetPrev = ResetCrypto.deriveKReset(
-                        idShared, prekeySSPrev, frame.senderFp, frame.recipFp, resetNonce, rIn
-                    )
-                    when (val out2 = ResetCrypto.decrypt(frame, kResetPrev)) {
-                        is ResetCrypto.DecodeOutcome.Ok -> {
-                            prekeySSUsed = prekeySSPrev.copyOf()
-                            out2.plaintext
-                        }
-                        is ResetCrypto.DecodeOutcome.AeadFailure -> {
-                            eventLog("reset.dropped aead_failure_both_slots R_in=$rIn")
-                            return Outcome.AeadFailure
-                        }
-                        is ResetCrypto.DecodeOutcome.InvalidPlaintext -> {
-                            eventLog("reset.dropped invalid_plaintext R_in=$rIn")
-                            return Outcome.InvalidPlaintext
-                        }
-                    }
-                }
-                is ResetCrypto.DecodeOutcome.InvalidPlaintext -> {
-                    eventLog("reset.dropped invalid_plaintext R_in=$rIn")
-                    return Outcome.InvalidPlaintext
-                }
+        val opened = when (val result = openFrame(contactId, frame, idShared, resetNonce, rIn, now)) {
+            is OpenResult.Opened -> result
+            is OpenResult.Failed -> {
+                eventLog("reset.dropped ${result.outcome::class.simpleName} R_in=$rIn")
+                return result.outcome
             }
-        } finally {
-            prekeySSActive.fill(0)
-            prekeySSPrev?.fill(0)
-            kResetActive?.fill(0)
-            kResetPrev?.fill(0)
         }
-        // prekeySSUsed is a copy retained for the apply* branches' outbound enqueue.
-        val prekeySS = prekeySSUsed!!
+        val plaintext = opened.plaintext
+        val prekeySS = opened.prekeySS
 
         // Role split per [dr5] fingerprint-based ordering. From this side: peer = senderFp, me = recipFp.
         val peerIsBob = compareUnsignedBytes(frame.senderFp, frame.recipFp) >= 0
@@ -225,39 +198,27 @@ class ResetReceive(
             return Outcome.PostResetEphRejected
         }
 
-        // Three R_in cases per §6.3 pseudocode.
         try {
             return when {
-                rIn > contact.reset_epoch -> applyFreshReset(
+                plaintext.ack == ResetCrypto.ACK_ACKNOWLEDGER && rIn == contact.reset_epoch ->
+                    if (contact.expecting_ack != 0) applyReply(contact, plaintext, peerIsBob, now)
+                    else Outcome.DuplicateAck.also { eventLog("reset.duplicate_ack_dropped contact=$contactId R=$rIn") }
+                // Never reset, so there is nothing at this epoch to answer.
+                rIn == contact.reset_epoch && contact.reset_nonce == null -> Outcome.Replayed
+                rIn == contact.reset_epoch && resetNonce.contentEquals(contact.reset_nonce) ->
+                    repeatReply(contact, idShared, prekeySS, myRoleIsBob, now)
+                rIn == contact.reset_epoch && !myRoleIsBob -> {
+                    eventLog("reset.kept_own contact=$contactId R=$rIn")
+                    Outcome.KeptOwnReset
+                }
+                else -> applyFreshReset(
                     contact = contact,
                     rIn = rIn,
                     resetNonce = resetNonce,
-                    plaintext = plaintext,
+                    opened = opened,
                     peerIsBob = peerIsBob,
                     myRoleIsBob = myRoleIsBob,
                     idShared = idShared,
-                    prekeySS = prekeySS,
-                    now = now
-                )
-                // rIn == contact.reset_epoch — same-R cases.
-                contact.expecting_ack != 0 -> applyConvergence(
-                    contact = contact,
-                    rIn = rIn,
-                    plaintext = plaintext,
-                    peerIsBob = peerIsBob,
-                    myRoleIsBob = myRoleIsBob,
-                    idShared = idShared,
-                    prekeySS = prekeySS,
-                    now = now
-                )
-                else -> applyLostAck(
-                    contact = contact,
-                    rIn = rIn,
-                    plaintext = plaintext,
-                    peerIsBob = peerIsBob,
-                    myRoleIsBob = myRoleIsBob,
-                    idShared = idShared,
-                    prekeySS = prekeySS,
                     now = now
                 )
             }
@@ -266,17 +227,71 @@ class ResetReceive(
         }
     }
 
+    private sealed class OpenResult {
+        /** [prekeySS] belongs to the caller, who wipes it. */
+        class Opened(
+            val plaintext: ResetCrypto.Plaintext,
+            val prekeySS: ByteArray,
+            val withPreviousPrekey: Boolean
+        ) : OpenResult()
+        class Failed(val outcome: Outcome) : OpenResult()
+    }
+
+    /** §3.2 §6.5 — tries the active prekey, then the one before it, unless that expired. */
+    private fun openFrame(
+        contactId: String,
+        frame: FrameCodec.DecodedFrame,
+        idShared: ByteArray,
+        resetNonce: ByteArray,
+        rIn: Int,
+        now: Long
+    ): OpenResult {
+        for (withPrevious in listOf(false, true)) {
+            val prekey = (if (withPrevious) loadPreviousPrekeySS(contactId, now) else loadActivePrekeySS(contactId))
+                ?: continue
+            var keep = false
+            try {
+                // A reset into an epoch is always sealed with a prekey from before it.
+                if (prekey.epoch >= rIn) continue
+                val kReset = ResetCrypto.deriveKReset(
+                    idShared, prekey.sharedSecret, frame.senderFp, frame.recipFp, resetNonce, rIn
+                )
+                val decoded = try {
+                    ResetCrypto.decrypt(frame, kReset)
+                } finally {
+                    kReset.fill(0)
+                }
+                when (decoded) {
+                    is ResetCrypto.DecodeOutcome.Ok -> {
+                        keep = true
+                        return OpenResult.Opened(decoded.plaintext, prekey.sharedSecret, withPrevious)
+                    }
+                    is ResetCrypto.DecodeOutcome.InvalidPlaintext -> return OpenResult.Failed(Outcome.InvalidPlaintext)
+                    is ResetCrypto.DecodeOutcome.AeadFailure -> Unit
+                }
+            } finally {
+                if (!keep) prekey.sharedSecret.fill(0)
+            }
+        }
+        return OpenResult.Failed(Outcome.AeadFailure)
+    }
+
+    /**
+     * Adopts the session that the peer asks for. Usually `R_in > contact.R`. At the same
+     * epoch it replaces our own request, because the lower fingerprint wins.
+     */
     private fun applyFreshReset(
         contact: ContactEntity,
         rIn: Int,
         resetNonce: ByteArray,
-        plaintext: ResetCrypto.Plaintext,
+        opened: OpenResult.Opened,
         peerIsBob: Boolean,
         myRoleIsBob: Boolean,
         idShared: ByteArray,
-        prekeySS: ByteArray,
         now: Long
     ): Outcome {
+        val plaintext = opened.plaintext
+        val prekeySS = opened.prekeySS
         // Inbound rate limit — applied AFTER AEAD success so unauthenticated spam doesn't burn it.
         val (windowStart, count) = rollInboundWindow(contact, now)
         if (count >= INBOUND_MAX_PER_24H) {
@@ -318,9 +333,10 @@ class ResetReceive(
             pn = 0,
             reset_epoch = rIn,
             reset_nonce = resetNonce.copyOf(),
-            // Pseudocode: contact.expecting_ack = (ack == 0). Stays TRUE on the recipient side
-            // until peer's ack=1 arrives via the convergence branch — see §6.3 pseudocode.
-            expecting_ack = if (plaintext.ack == ResetCrypto.ACK_INITIATOR) 1 else 0,
+            // Only the side that asked waits for a reply. No version ever acknowledges a
+            // reply, so waiting here (as §6.3 says) blocked the responder for good.
+            expecting_ack = 0,
+            reset_started_at = now,
             inbound_reset_window_start = windowStart,
             inbound_reset_count_24h = count + 1,
             // Reset counter is cleared on every successful AEAD per the DR8 pattern.
@@ -330,18 +346,27 @@ class ResetReceive(
         wiped = ensureMyPostResetEph(wiped, myRoleIsBob)
         wiped = ensurePeerPostResetEph(wiped, peerIsBob, plaintext.postResetEphPub)
 
-        // Any prior outbound RESET row was for an older R — peer's reset supersedes ours.
-        deleteResetOutboxRowsInsideTxn(contact.id)
+        // Our own request, or a reply to an older one, is superseded.
+        discardFramesOfOldSession(contact.id)
+        db.pendingOutboundFrameDao().deleteKindBlocking(contact.id, PendingOutboundFrameEntity.FRAME_KIND_RESET)
 
-        // §3.2 §6.6 — unconditional wipe of stale previous + orphaned pending rows
-        // before inserting the fresh previous(R) / active(R+1).
+        // Keep the prekey that opened this request as `previous`: until the peer has our
+        // reply, it seals its requests with that one. Usually it is the active one. It is
+        // the previous one when the peer never got our last reply.
         val raw = db.openHelper.writableDatabase
+        val (kept, dropped) =
+            if (opened.withPreviousPrekey) "previous" to "active" else "active" to "previous"
         raw.execSQL(
-            "DELETE FROM prekey_epochs WHERE contact_id = ? AND status IN ('previous', 'pending')",
-            arrayOf<Any>(contact.id)
+            "DELETE FROM prekey_epochs WHERE contact_id = ? AND status IN (?, 'pending')",
+            arrayOf<Any>(contact.id, dropped)
+        )
+        // No expiry yet: that starts when the peer uses the new session.
+        raw.execSQL(
+            "UPDATE prekey_epochs SET status = 'previous', expires_at = NULL WHERE contact_id = ? AND status = ?",
+            arrayOf<Any>(contact.id, kept)
         )
 
-        // §6.3 step (3): promote — move active(R-1) → previous, insert fresh active(R).
+        // §6.3 step (3): insert fresh active(R).
         val newKp = Prekey.generate()
         val newRowId = PrekeyEpochEntity.rowIdFor(contact.id, rIn)
         val (privW, privH) = wrapMac.wrapAndMac(
@@ -349,11 +374,6 @@ class ResetReceive(
         )
         newKp.priv.fill(0)
 
-        // active(R-1) → previous (sets expires_at = now + 10min)
-        raw.execSQL(
-            "UPDATE prekey_epochs SET status = 'previous', expires_at = ? WHERE contact_id = ? AND status = 'active'",
-            arrayOf<Any>(now + PREVIOUS_TTL_MS, contact.id)
-        )
         db.prekeyEpochDao().insertBlocking(
             PrekeyEpochEntity(
                 contact_id = contact.id,
@@ -370,134 +390,123 @@ class ResetReceive(
         upsertContactBlocking(wiped)
 
         if (plaintext.ack == ResetCrypto.ACK_INITIATOR) {
-            enqueueAckOutbound(
+            enqueueResetOutbound(
                 contact = wiped,
                 idShared = idShared,
                 prekeySS = prekeySS,
                 resetNonce = resetNonce,
-                rOut = rIn,
+                ack = ResetCrypto.ACK_ACKNOWLEDGER,
                 myRoleIsBob = myRoleIsBob,
                 stagedPrekeyPub = newKp.pub,
                 now = now
             )
         }
+        greetIfPossible(wiped, now)
         eventLog("reset.fresh contact=${contact.id} R=$rIn role=${if (myRoleIsBob) "bob" else "alice"} ack=${plaintext.ack.toInt() and 0xff}")
         return Outcome.FreshReset
     }
 
-    private fun applyConvergence(
+    /** The peer accepted our request: the new session is complete. */
+    private fun applyReply(
         contact: ContactEntity,
-        rIn: Int,
         plaintext: ResetCrypto.Plaintext,
         peerIsBob: Boolean,
-        myRoleIsBob: Boolean,
-        idShared: ByteArray,
-        prekeySS: ByteArray,
         now: Long
     ): Outcome {
-        // Helpers fire idempotently (no-op if slots already populated).
-        var updated = ensureMyPostResetEph(contact, myRoleIsBob)
-        updated = ensurePeerPostResetEph(updated, peerIsBob, plaintext.postResetEphPub)
+        val completed = ensurePeerPostResetEph(contact, peerIsBob, plaintext.postResetEphPub).copy(expecting_ack = 0)
+        upsertContactBlocking(completed)
+        // Also a reply of ours to an older request: the peer has moved on with this one.
+        db.pendingOutboundFrameDao().deleteKindBlocking(contact.id, PendingOutboundFrameEntity.FRAME_KIND_RESET)
 
-        return if (plaintext.ack == ResetCrypto.ACK_ACKNOWLEDGER) {
-            // Peer acked our initiation: clear expecting_ack, unblock DATA, and
-            // drop our retransmit row so the [dr15] schedule stops on next tick.
-            deleteResetOutboxRowsInsideTxn(contact.id)
-            upsertContactBlocking(updated.copy(expecting_ack = 0))
+        // §3.2 §6.4 atomic promotion: active(R-1) → previous, pending(R) → active
+        // (binding the peer's freshly-announced stagedPrekeyPub).
+        val raw = db.openHelper.writableDatabase
+        raw.execSQL(
+            "DELETE FROM prekey_epochs WHERE contact_id = ? AND status = 'previous'",
+            arrayOf<Any>(contact.id)
+        )
+        raw.execSQL(
+            "UPDATE prekey_epochs SET status = 'previous', expires_at = ? WHERE contact_id = ? AND status = 'active'",
+            arrayOf<Any>(now + PREVIOUS_TTL_MS, contact.id)
+        )
+        raw.execSQL(
+            "UPDATE prekey_epochs SET status = 'active', peer_pub = ? WHERE contact_id = ? AND status = 'pending' AND epoch = ?",
+            arrayOf<Any>(plaintext.stagedPrekeyPub.copyOf(), contact.id, contact.reset_epoch)
+        )
+        greetIfPossible(completed, now)
+        eventLog("reset.acknowledged contact=${contact.id} R=${contact.reset_epoch}")
+        return Outcome.Acknowledged
+    }
 
-            // §3.2 §6.4 atomic promotion: active(R-1) → previous, pending(R) → active
-            // (binding the peer's freshly-announced stagedPrekeyPub).
-            val raw = db.openHelper.writableDatabase
-            raw.execSQL(
-                "UPDATE prekey_epochs SET status = 'previous', expires_at = ? WHERE contact_id = ? AND status = 'active'",
-                arrayOf<Any>(now + PREVIOUS_TTL_MS, contact.id)
-            )
-            val bindPeer = plaintext.stagedPrekeyPub.copyOf()
-            raw.execSQL(
-                "UPDATE prekey_epochs SET status = 'active', peer_pub = ? WHERE contact_id = ? AND status = 'pending' AND epoch = ?",
-                arrayOf<Any>(bindPeer, contact.id, rIn)
-            )
-            eventLog("reset.acknowledged contact=${contact.id} R=$rIn")
-            Outcome.Acknowledged
-        } else {
-            // Peer retransmitted ack=0 (or concurrent init at same R): re-ack.
-            // The re-ack gets a FRESH nonce: in concurrent init our persisted
-            // nonce already sealed our own ack=0 initiator frame, and the AEAD
-            // nonce is pinned — reusing that K_reset for a different plaintext
-            // would be Poly1305 one-time-key reuse (tag forgery under K_reset).
-            // Safe on the wire: the receiver derives K_reset from the nonce
-            // carried in the frame header, and the convergence/lost-ack receive
-            // paths never consume an ack frame's nonce for state.
-            upsertContactBlocking(updated)
-            check(contact.reset_nonce != null) { "reset_nonce missing while expecting_ack=true" }
-            enqueueAckOutbound(
-                contact = updated,
+    /** The peer repeats the request we accepted, so it does not have our reply yet. */
+    private fun repeatReply(
+        contact: ContactEntity,
+        idShared: ByteArray,
+        prekeySS: ByteArray,
+        myRoleIsBob: Boolean,
+        now: Long
+    ): Outcome {
+        val queued = db.pendingOutboundFrameDao()
+            .makeResetDueBlocking(contact.id, PendingOutboundFrameEntity.RESET_ROLE_REPLY)
+        if (queued == 0) {
+            // A fresh nonce: the AEAD nonce is pinned, so sealing a second plaintext
+            // under the K_reset of our first reply would be Poly1305 one-time-key reuse.
+            // The receiver derives K_reset from the nonce in the frame header, and never
+            // takes state from the nonce of a reply.
+            enqueueResetOutbound(
+                contact = contact,
                 idShared = idShared,
                 prekeySS = prekeySS,
                 resetNonce = ResetCrypto.newResetNonce(),
-                rOut = rIn,
+                ack = ResetCrypto.ACK_ACKNOWLEDGER,
                 myRoleIsBob = myRoleIsBob,
                 stagedPrekeyPub = readOwnActivePrekeyPub(contact.id),
                 now = now
             )
-            eventLog("reset.reacked contact=${contact.id} R=$rIn")
-            Outcome.Reacked
+        }
+        eventLog("reset.reacked contact=${contact.id} R=${contact.reset_epoch}")
+        return Outcome.Reacked
+    }
+
+    /**
+     * The peer can open nothing any more that was sealed for the old session. Messages
+     * are encrypted again; receipts are not needed, because the peer sends its messages
+     * again; an old greeting has no meaning.
+     */
+    private fun discardFramesOfOldSession(contactId: String) {
+        val outbox = db.pendingOutboundFrameDao()
+        outbox.deleteKindBlocking(contactId, PendingOutboundFrameEntity.FRAME_KIND_RECEIPT)
+        outbox.deletePayloadKindBlocking(contactId, MessagePayload.KIND_HELLO.toInt())
+        outbox.markDataForSealingBlocking(contactId)
+    }
+
+    /**
+     * The first DATA frame of a session lets the higher fingerprint send, and tells the
+     * peer that its reply arrived. Queued here so that neither waits for a user.
+     */
+    private fun greetIfPossible(contact: ContactEntity, now: Long) {
+        if (RatchetSealer.canSend(contact)) {
+            sealer.enqueueInsideTxn(contact.id, MessagePayload.encodeHello(), newUuid(), now)
         }
     }
 
-    /** Reads our active prekey pub from the in-progress txn. Used when re-acking. */
+    /** Reads our active prekey pub from the in-progress txn. Used when repeating a reply. */
     private fun readOwnActivePrekeyPub(contactId: String): ByteArray {
         val row = db.prekeyEpochDao().byStatusBlocking(contactId, PrekeyEpochEntity.STATUS_ACTIVE)
-            ?: error("prekey_epochs.active row missing while re-acking contact $contactId")
+            ?: error("prekey_epochs.active row missing while repeating the reply to contact $contactId")
         return row.my_pub.copyOf()
     }
 
-    private fun applyLostAck(
-        contact: ContactEntity,
-        rIn: Int,
-        plaintext: ResetCrypto.Plaintext,
-        peerIsBob: Boolean,
-        myRoleIsBob: Boolean,
-        idShared: ByteArray,
-        prekeySS: ByteArray,
-        now: Long
-    ): Outcome {
-        // Adopt peer's pub if we hadn't yet (idempotent); do NOT mutate ratchet state.
-        val updated = ensurePeerPostResetEph(contact, peerIsBob, plaintext.postResetEphPub)
-        if (updated !== contact) upsertContactBlocking(updated)
-
-        return if (plaintext.ack == ResetCrypto.ACK_INITIATOR) {
-            if (contact.reset_nonce == null) {
-                // Unsolicited ack=0 at our current R with no persisted nonce — happens
-                // only on a freshly-paired contact where R==0 has never been touched.
-                // No reset is in flight to re-ack; drop silently.
-                eventLog("reset.lost_ack_dropped_no_nonce contact=${contact.id} R=$rIn")
-                return Outcome.Replayed
-            }
-            // Fresh nonce for the same reason as the convergence re-ack: if we
-            // initiated this R, our ack=0 already used contact.reset_nonce.
-            enqueueAckOutbound(
-                contact = updated,
-                idShared = idShared,
-                prekeySS = prekeySS,
-                resetNonce = ResetCrypto.newResetNonce(),
-                rOut = rIn,
-                myRoleIsBob = myRoleIsBob,
-                stagedPrekeyPub = readOwnActivePrekeyPub(contact.id),
-                now = now
-            )
-            eventLog("reset.lost_ack_reacked contact=${contact.id} R=$rIn")
-            Outcome.Reacked
-        } else {
-            // ack==1 duplicate: already handled previously, no-op.
-            eventLog("reset.duplicate_ack_dropped contact=${contact.id} R=$rIn")
-            Outcome.DuplicateAck
-        }
-    }
-
-    private fun initInsideTxn(contactId: String, idShared: ByteArray): Outcome {
+    private fun initInsideTxn(contactId: String, idShared: ByteArray, forceNewEpoch: Boolean): Outcome {
         val now = clock()
         val contact = loadContactBlocking(contactId)
+        val outbox = db.pendingOutboundFrameDao()
+        if (!forceNewEpoch && contact.expecting_ack != 0 &&
+            outbox.makeResetDueBlocking(contactId, PendingOutboundFrameEntity.RESET_ROLE_INITIATION) > 0
+        ) {
+            eventLog("reset.init_repeated contact=$contactId R=${contact.reset_epoch}")
+            return Outcome.InitiatedReset
+        }
         if (contact.budget_exhausted_until > now) {
             eventLog("reset.init_refused budget_exhausted contact=$contactId until=${contact.budget_exhausted_until}")
             return Outcome.InitiationRefusedBudget
@@ -508,8 +517,8 @@ class ResetReceive(
 
         // §3.2 §6.2 — derive prekeySS from the active row (pre-promotion). The
         // outbound RESET keys under this prekeySS; the pending(newR) row's
-        // peer_pub is filled when ack=1 arrives via applyConvergence.
-        val prekeySS = loadActivePrekeySS(contactId)
+        // peer_pub is filled when ack=1 arrives via applyReply.
+        val prekeySS = loadActivePrekeySS(contactId).sharedSecret
         try {
             val rk0 = Bootstrap.deriveResetRootKey(idShared, prekeySS, newR, resetNonce)
             val rowId = contact.id.toByteArray(Charsets.UTF_8)
@@ -537,17 +546,21 @@ class ResetReceive(
                 pn = 0,
                 reset_epoch = newR,
                 reset_nonce = resetNonce.copyOf(),
-                expecting_ack = 1
+                expecting_ack = 1,
+                reset_started_at = now
             )
             wiped = ensureMyPostResetEph(wiped, myRoleIsBob)
-            // Any stale RESET rows from prior initiations would race against the new
-            // schedule; drop them before INSERTing the fresh row.
-            deleteResetOutboxRowsInsideTxn(contact.id)
+            discardFramesOfOldSession(contact.id)
+            // Only our own older requests. A reply that the peer has not confirmed stays:
+            // it carries the prekey that the peer needs to open this request.
+            outbox.deleteResetRoleBlocking(contact.id, PendingOutboundFrameEntity.RESET_ROLE_INITIATION)
 
-            // §3.2 §6.6 — wipe stale previous + orphaned pending rows before staging the new pending(newR).
+            // §3.2 §6.6 — wipe stale previous + orphaned pending rows before staging the new
+            // pending(newR). A previous prekey without expiry belongs to an unconfirmed reply.
             val raw = db.openHelper.writableDatabase
             raw.execSQL(
-                "DELETE FROM prekey_epochs WHERE contact_id = ? AND status IN ('previous', 'pending')",
+                "DELETE FROM prekey_epochs WHERE contact_id = ? AND " +
+                    "(status = 'pending' OR (status = 'previous' AND expires_at IS NOT NULL))",
                 arrayOf<Any>(contact.id)
             )
 
@@ -573,13 +586,12 @@ class ResetReceive(
 
             upsertContactBlocking(wiped)
 
-            enqueueInitiatorOutbound(
+            enqueueResetOutbound(
                 contact = wiped,
                 idShared = idShared,
                 prekeySS = prekeySS,
                 resetNonce = resetNonce,
-                rOut = newR,
-                peerFp = peerFp,
+                ack = ResetCrypto.ACK_INITIATOR,
                 myRoleIsBob = myRoleIsBob,
                 stagedPrekeyPub = newKp.pub,
                 now = now
@@ -625,67 +637,18 @@ class ResetReceive(
         return if (active) ws to contact.inbound_reset_count_24h else now to 0
     }
 
-    private fun enqueueAckOutbound(
-        contact: ContactEntity,
-        idShared: ByteArray,
-        prekeySS: ByteArray,
-        resetNonce: ByteArray,
-        rOut: Int,
-        myRoleIsBob: Boolean,
-        stagedPrekeyPub: ByteArray,
-        now: Long
-    ) {
-        enqueueResetOutbound(
-            contact = contact,
-            idShared = idShared,
-            prekeySS = prekeySS,
-            resetNonce = resetNonce,
-            rOut = rOut,
-            ack = ResetCrypto.ACK_ACKNOWLEDGER,
-            myRoleIsBob = myRoleIsBob,
-            peerFp = peerFingerprintOf(contact),
-            now = now,
-            stagedPrekeyPub = stagedPrekeyPub
-        )
-    }
-
-    private fun enqueueInitiatorOutbound(
-        contact: ContactEntity,
-        idShared: ByteArray,
-        prekeySS: ByteArray,
-        resetNonce: ByteArray,
-        rOut: Int,
-        peerFp: ByteArray,
-        myRoleIsBob: Boolean,
-        stagedPrekeyPub: ByteArray,
-        now: Long
-    ) {
-        enqueueResetOutbound(
-            contact = contact,
-            idShared = idShared,
-            prekeySS = prekeySS,
-            resetNonce = resetNonce,
-            rOut = rOut,
-            ack = ResetCrypto.ACK_INITIATOR,
-            myRoleIsBob = myRoleIsBob,
-            peerFp = peerFp,
-            now = now,
-            stagedPrekeyPub = stagedPrekeyPub
-        )
-    }
-
+    /** Queues a RESET into `contact.reset_epoch`: our request, or our reply to the peer's. */
     private fun enqueueResetOutbound(
         contact: ContactEntity,
         idShared: ByteArray,
         prekeySS: ByteArray,
         resetNonce: ByteArray,
-        rOut: Int,
         ack: Byte,
         myRoleIsBob: Boolean,
-        peerFp: ByteArray,
-        now: Long,
-        stagedPrekeyPub: ByteArray
+        stagedPrekeyPub: ByteArray,
+        now: Long
     ) {
+        val peerFp = peerFingerprintOf(contact)
         val postResetEphPub = if (myRoleIsBob) {
             requireNotNull(contact.dhs_pub) { "Bob-role outbound RESET requires dhs_pub" }.copyOf()
         } else {
@@ -693,14 +656,14 @@ class ResetReceive(
         }
         val uuid = newUuid().also { require(it.size == FrameCodec.UUID_BYTES) }
         val kReset = ResetCrypto.deriveKReset(
-            idShared, prekeySS, ownFingerprint32, peerFp, resetNonce, rOut
+            idShared, prekeySS, ownFingerprint32, peerFp, resetNonce, contact.reset_epoch
         )
         val wire = try {
             ResetCrypto.encode(
                 senderFp = ownFingerprint32,
                 recipFp = peerFp,
                 resetNonce = resetNonce,
-                R = rOut,
+                R = contact.reset_epoch,
                 uuid = uuid,
                 timestampMs = now,
                 plaintext = ResetCrypto.Plaintext(
@@ -714,7 +677,7 @@ class ResetReceive(
             kReset.fill(0)
         }
         val (wrapped, hmac) = wrapMac.wrapAndMac(
-            COL_OUTBOUND_WRAPPED, uuid, wire
+            RatchetSealer.COL_WRAPPED_FRAME, uuid, wire
         )
         db.pendingOutboundFrameDao().insertBlocking(
             PendingOutboundFrameEntity(
@@ -724,7 +687,10 @@ class ResetReceive(
                 wrapped_frame = wrapped,
                 frame_hmac = hmac,
                 created_at = now,
-                attempts = 0
+                attempts = 0,
+                session_epoch = contact.reset_epoch,
+                reset_role = if (ack == ResetCrypto.ACK_INITIATOR) PendingOutboundFrameEntity.RESET_ROLE_INITIATION
+                else PendingOutboundFrameEntity.RESET_ROLE_REPLY
             )
         )
     }
@@ -734,57 +700,36 @@ class ResetReceive(
         return Bootstrap.fingerprintBytes(pub)
     }
 
-    /**
-     * Loads the contact's `status='active'` prekey row and derives
-     * `prekeySS = X25519(unwrap(my_priv), peer_pub)`. The caller owns the
-     * returned 32-byte buffer and MUST `fill(0)` after use.
-     */
-    private fun loadActivePrekeySS(contactId: String): ByteArray {
+    /** `X25519(my_priv, peer_pub)` of one prekey row. The holder MUST wipe [sharedSecret] after use. */
+    private class PrekeySecret(val epoch: Int, val sharedSecret: ByteArray)
+
+    private fun loadActivePrekeySS(contactId: String): PrekeySecret {
         val row = db.prekeyEpochDao().byStatusBlocking(contactId, PrekeyEpochEntity.STATUS_ACTIVE)
             ?: error("prekey_epochs.active row missing for contact $contactId")
         val peer = row.peer_pub
             ?: error("prekey_epochs.active.peer_pub NULL for contact $contactId")
-        val rId = PrekeyEpochEntity.rowIdFor(contactId, row.epoch)
-        val myPriv = wrapMac.unwrapAndVerify(
-            PrekeyEpochEntity.COL_MY_PRIV, rId, row.my_priv_wrapped, row.my_priv_hmac
-        )
-        return try {
-            Prekey.sharedSecret(myPriv, peer)
-        } finally {
-            myPriv.fill(0)
-        }
+        return derivePrekeySecret(row, peer)
     }
 
-    /** Same as [loadActivePrekeySS] but for the `status='previous'` row. Returns null if absent or expired. */
-    private fun loadPreviousPrekeySS(contactId: String, now: Long): ByteArray? {
+    /** Null if there is none or it expired. No expiry date means that the peer may still need it. */
+    private fun loadPreviousPrekeySS(contactId: String, now: Long): PrekeySecret? {
         val row = db.prekeyEpochDao().byStatusBlocking(contactId, PrekeyEpochEntity.STATUS_PREVIOUS)
             ?: return null
-        val exp = row.expires_at ?: return null
-        if (exp <= now) return null
+        if (row.expires_at != null && row.expires_at <= now) return null
         val peer = row.peer_pub ?: return null
-        val rId = PrekeyEpochEntity.rowIdFor(contactId, row.epoch)
+        return derivePrekeySecret(row, peer)
+    }
+
+    private fun derivePrekeySecret(row: PrekeyEpochEntity, peerPub: ByteArray): PrekeySecret {
         val myPriv = wrapMac.unwrapAndVerify(
-            PrekeyEpochEntity.COL_MY_PRIV, rId, row.my_priv_wrapped, row.my_priv_hmac
+            PrekeyEpochEntity.COL_MY_PRIV, PrekeyEpochEntity.rowIdFor(row.contact_id, row.epoch),
+            row.my_priv_wrapped, row.my_priv_hmac
         )
         return try {
-            Prekey.sharedSecret(myPriv, peer)
+            PrekeySecret(row.epoch, Prekey.sharedSecret(myPriv, peerPub))
         } finally {
             myPriv.fill(0)
         }
-    }
-
-    /**
-     * Drop any RESET rows currently sitting in the outbox for [contactId]. Called
-     * from inside the active txn whenever the state mutates such that those rows
-     * would be stale: (a) we adopted a peer's higher R; (b) peer acked our init;
-     * (c) we're about to insert a fresh RESET row for a new initiation. The
-     * [dr15] retransmit job notices the absence on its next tick and exits.
-     */
-    private fun deleteResetOutboxRowsInsideTxn(contactId: String) {
-        db.openHelper.writableDatabase.execSQL(
-            "DELETE FROM pending_outbound_frames WHERE contact_id = ? AND frame_kind = ?",
-            arrayOf<Any>(contactId, PendingOutboundFrameEntity.FRAME_KIND_RESET)
-        )
     }
 
     private fun loadContactBlocking(contactId: String): ContactEntity =
@@ -809,6 +754,7 @@ class ResetReceive(
             put("ns", c.ns); put("nr", c.nr); put("pn", c.pn)
             put("reset_epoch", c.reset_epoch); put("reset_nonce", c.reset_nonce)
             put("expecting_ack", c.expecting_ack)
+            put("reset_started_at", c.reset_started_at)
             put("auto_reset_window_start", c.auto_reset_window_start)
             put("auto_reset_count_24h", c.auto_reset_count_24h)
             put("last_auto_reset_at", c.last_auto_reset_at)
@@ -823,7 +769,7 @@ class ResetReceive(
         // DELETE-then-INSERT, which cascades through ForeignKey.CASCADE on
         // `pending_outbound_frames`, `messages`, and `skipped_message_keys`.
         // Reset paths that intentionally drop those child rows do their own
-        // explicit DELETEs (e.g. deleteResetOutboxRowsInsideTxn) — they
+        // explicit DELETEs (e.g. discardFramesOfOldSession) — they
         // don't lean on cascade.
         val rows = raw.update(
             "contacts",
@@ -844,13 +790,13 @@ class ResetReceive(
         /**
          * §3.2 §6.6 — TTL applied to the row demoted from `active` to `previous`. A
          * RESET in flight that was keyed under the pre-rotation prekey can still be
-         * opened within this window via [loadPreviousPrekeySS].
+         * opened within this window via [loadPreviousPrekeySS]. The side that accepted
+         * the reset starts the window when the peer first uses the new session.
          */
         const val PREVIOUS_TTL_MS = 10L * 60L * 1000L
 
         private const val COL_RK = "contacts.rk_wrapped"
         private const val COL_DHS_PRIV = "contacts.dhs_priv_wrapped"
-        private const val COL_OUTBOUND_WRAPPED = "pending_outbound_frames.wrapped_frame"
 
         private fun defaultUuidBytes(): ByteArray {
             val u = UUID.randomUUID()

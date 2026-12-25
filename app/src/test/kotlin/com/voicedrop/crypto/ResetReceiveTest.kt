@@ -157,15 +157,15 @@ class ResetReceiveTest {
             "rk_wrapped must change after fresh reset",
             after.rk_wrapped.contentEquals(before)
         )
-        // We're Alice locally → no dhs_priv generated; peer is Bob → adopt peer's pub.
-        assertNull("Alice-role: dhs_priv unset", after.dhs_priv_wrapped)
-        assertNull("Alice-role: dhs_pub unset", after.dhs_pub)
+        // Peer is Bob → adopt peer's pub, and greet in the new session at once.
         assertNotNull("Bob-peer: dhr_pub adopted", after.dhr_pub)
-        // ack=1 enqueued.
-        assertEquals(1, outboxCount(fx.contactId))
-        // Sending chain wiped.
-        assertNull(after.cks_wrapped); assertNull(after.ckr_wrapped)
-        assertEquals(0, after.ns); assertEquals(0, after.nr); assertEquals(0, after.pn)
+        assertEquals("ack=1 enqueued", 1, resetRows(fx.contactId).size)
+        val greeting = outboxRows(fx.contactId, PendingOutboundFrameEntity.FRAME_KIND_DATA).single()
+        assertEquals(MessagePayload.KIND_HELLO.toInt(), greeting.payload_kind)
+        assertEquals(3, greeting.session_epoch)
+        // Chains wiped; only the greeting has used the new one.
+        assertNull(after.ckr_wrapped)
+        assertEquals(1, after.ns); assertEquals(0, after.nr); assertEquals(0, after.pn)
         // Inbound rate counter ticked.
         assertEquals(1, after.inbound_reset_count_24h)
     }
@@ -183,6 +183,7 @@ class ResetReceiveTest {
         assertNotNull(after.dhs_priv_wrapped)
         assertNotNull(after.dhs_pub)
         assertNull(after.dhr_pub)
+        assertEquals("cannot greet yet", 1, outboxCount(fx.contactId))
     }
 
     @Test
@@ -192,11 +193,13 @@ class ResetReceiveTest {
         val frame = buildInboundFrame(fx, rIn = 1, ack = ResetCrypto.ACK_INITIATOR, resetNonce = randomNonce())
         fx.receive.onResetFrame(fx.contactId, frame)
 
-        val row = db.pendingOutboundFrameDao().getByContact(fx.contactId).single()
-        assertEquals(PendingOutboundFrameEntity.FRAME_KIND_RESET, row.frame_kind)
+        val row = resetRows(fx.contactId).single()
+        assertEquals(PendingOutboundFrameEntity.RESET_ROLE_REPLY, row.reset_role)
         val ack = decodeOutbox(fx, row)
         assertEquals(ResetCrypto.ACK_ACKNOWLEDGER, ack.ackByte)
         assertEquals(1, ack.rOut)
+        // Was 1, which blocked the responder for good: nobody acknowledges a reply.
+        assertEquals("the responder does not wait", 0, db.contactDao().getById(fx.contactId)!!.expecting_ack)
     }
 
     @Test
@@ -207,10 +210,9 @@ class ResetReceiveTest {
         // Use Bob-peer + a real X25519 pub so the validator accepts.
         val frame = buildInboundFrame(fx, rIn = 1, ack = ResetCrypto.ACK_ACKNOWLEDGER, resetNonce = randomNonce())
         fx.receive.onResetFrame(fx.contactId, frame)
-        assertEquals(0, outboxCount(fx.contactId))
+        assertEquals(0, resetRows(fx.contactId).size)
         val after = db.contactDao().getById(fx.contactId)!!
         assertEquals(1, after.reset_epoch)
-        // Per §6.3 pseudocode: expecting_ack = (ack == 0) = false here.
         assertEquals(0, after.expecting_ack)
     }
 
@@ -290,27 +292,32 @@ class ResetReceiveTest {
         assertSame(ResetReceive.Outcome.Acknowledged, outcome)
         val after = db.contactDao().getById(fx.contactId)!!
         assertEquals(0, after.expecting_ack)
-        // DR15: peer's ack-of-our-init drops our retransmit row so the [dr15]
-        // schedule's next tick exits cleanly.
-        assertEquals(0, outboxCount(fx.contactId))
+        assertEquals("the request is answered, so it is not sent again", 0, resetRows(fx.contactId).size)
         assertTrue("initialOutbox should have been 1 before the ack arrived", initialOutbox == 1)
     }
 
     @Test
-    fun reset_init_deletesStaleOutboxResetRows_beforeNewInsert() = runBlocking {
-        // First init lays down RESET row at R=1.
+    fun reset_askedAgainWhileWaiting_repeatsTheSameRequest() = runBlocking {
         val fx = freshContact(role = Role.ALICE, reset_epoch = 0)
         fx.receive.manualResetInitiate(fx.contactId)
-        assertEquals(1, outboxCount(fx.contactId))
+        val request = resetRows(fx.contactId).single()
+        assertEquals(PendingOutboundFrameEntity.RESET_ROLE_INITIATION, request.reset_role)
+        db.pendingOutboundFrameDao().postponeRowBlocking(request.uuid, Long.MAX_VALUE)
 
-        // Force a second manual init — older row should be deleted before INSERT.
+        assertSame(ResetReceive.Outcome.InitiatedReset, fx.receive.manualResetInitiate(fx.contactId))
+
+        val repeated = resetRows(fx.contactId).single()
+        assertArrayEquals(request.wrapped_frame, repeated.wrapped_frame)
+        assertEquals("due now", 0L, repeated.next_attempt_at)
+        assertEquals(1, db.contactDao().getById(fx.contactId)!!.reset_epoch)
+    }
+
+    @Test
+    fun reset_forcedNewEpoch_replacesTheRequest() = runBlocking {
+        val fx = freshContact(role = Role.ALICE, reset_epoch = 0)
         fx.receive.manualResetInitiate(fx.contactId)
-
-        // Only ONE RESET row remains, for R=2.
-        val rows = db.pendingOutboundFrameDao().getByContact(fx.contactId)
-        assertEquals(1, rows.size)
-        val ack = decodeOutbox(fx, rows.single())
-        assertEquals(2, ack.rOut)
+        fx.receive.manualResetInitiate(fx.contactId, forceNewEpoch = true)
+        assertEquals(2, decodeOutbox(fx, resetRows(fx.contactId).single()).rOut)
     }
 
     @Test
@@ -327,73 +334,105 @@ class ResetReceiveTest {
         assertSame(ResetReceive.Outcome.FreshReset, outcome)
 
         // Our stale R=1 RESET row gone. The applyFreshReset ack=0 branch enqueued a
-        // new ack=1 row at R=2 — so outbox count is 1, not 0.
-        val rows = db.pendingOutboundFrameDao().getByContact(fx.contactId)
+        // new ack=1 row at R=2.
+        val rows = resetRows(fx.contactId)
         assertEquals(1, rows.size)
         val ack = decodeOutbox(fx, rows.single())
         assertEquals(2, ack.rOut)
         assertEquals(ResetCrypto.ACK_ACKNOWLEDGER, ack.ackByte)
     }
 
+    /** Was: both sides re-acked and kept their own key, so the session never worked again. */
     @Test
-    fun reset_convergence_dupAckZero_reAcks() = runBlocking {
-        // Simulate: we initiated. Peer retransmits ack=0 (their initial RESET).
-        // We should re-enqueue our ack=1 using OUR persisted nonce.
+    fun reset_bothAskedAtOnce_lowerSideKeepsItsOwnRequest() = runBlocking {
         val fx = freshContact(role = Role.ALICE, reset_epoch = 0)
         fx.receive.manualResetInitiate(fx.contactId)
-        val ourNonce = db.contactDao().getById(fx.contactId)!!.reset_nonce!!.copyOf()
-        val initialOutbox = outboxCount(fx.contactId)
+        val before = db.contactDao().getById(fx.contactId)!!
 
-        // Peer's retransmit uses THEIR nonce (different from ours). K_reset on
-        // the wire is keyed under peer's nonce; we still derive correctly because
-        // we read the on-wire nonce from the header.
-        val theirNonce = randomNonce()
-        assertNotEquals(ourNonce.toHexLower(), theirNonce.toHexLower())
-        val frame = buildInboundFrame(fx, rIn = 1, ack = ResetCrypto.ACK_INITIATOR, resetNonce = theirNonce)
-        val outcome = fx.receive.onResetFrame(fx.contactId, frame)
-        assertSame(ResetReceive.Outcome.Reacked, outcome)
+        val frame = buildInboundFrame(fx, rIn = 1, ack = ResetCrypto.ACK_INITIATOR, resetNonce = randomNonce())
+        assertSame(ResetReceive.Outcome.KeptOwnReset, fx.receive.onResetFrame(fx.contactId, frame))
 
-        assertEquals(initialOutbox + 1, outboxCount(fx.contactId))
-        val newest = db.pendingOutboundFrameDao().getByContact(fx.contactId).last()
-        val ack = decodeOutbox(fx, newest)
-        // Our re-ack uses a FRESH nonce: our persisted nonce already sealed our
-        // own ack=0 initiator frame, and re-keying a different plaintext under
-        // the same K_reset (AEAD nonce is pinned) would be Poly1305 key reuse.
-        assertNotEquals(ourNonce.toHexLower(), ack.resetNonce.toHexLower())
-        assertNotEquals(theirNonce.toHexLower(), ack.resetNonce.toHexLower())
-        assertEquals(ResetCrypto.ACK_ACKNOWLEDGER, ack.ackByte)
+        val after = db.contactDao().getById(fx.contactId)!!
+        assertArrayEquals(before.rk_wrapped, after.rk_wrapped)
+        assertEquals("still waits for the reply", 1, after.expecting_ack)
+        assertEquals(PendingOutboundFrameEntity.RESET_ROLE_INITIATION, resetRows(fx.contactId).single().reset_role)
     }
 
     @Test
-    fun reset_lostAck_dupInitiator_recipientReAcks() = runBlocking {
-        // Sequence: peer sends fresh ack=0 → we process (no init from our side, so
-        // !expecting_ack after fresh-R per literal spec... ACTUALLY spec sets
-        // expecting_ack=(ack==0)=true on fresh-R recipient side, so this dup goes
-        // through CONVERGENCE branch, not lost-ack. So this test is renamed.)
-        //
-        // To exercise the literal lost-ack branch (R_in == R, !expecting_ack) we'd
-        // need recipient.expecting_ack=false at same R — only reachable by future
-        // protocol refinements. For now we test the practical "duplicate initiator
-        // re-acks" scenario which lands in CONVERGENCE.
-        val fx = freshContact(role = Role.ALICE, reset_epoch = 0)
-        val resetNonce = randomNonce()
-        val first = buildInboundFrame(fx, rIn = 1, ack = ResetCrypto.ACK_INITIATOR, resetNonce = resetNonce)
-        fx.receive.onResetFrame(fx.contactId, first)
-        val mid = db.contactDao().getById(fx.contactId)!!
-        assertEquals(1, mid.reset_epoch)
-        assertEquals(1, mid.expecting_ack) // recipient stays expecting per spec literal
-        val initialOutbox = outboxCount(fx.contactId)
-        assertEquals(1, initialOutbox)
+    fun reset_bothAskedAtOnce_higherSideAdoptsThePeersRequest() = runBlocking {
+        val fx = freshContact(role = Role.BOB, reset_epoch = 0)
+        fx.receive.manualResetInitiate(fx.contactId)
 
-        // Peer retransmits the SAME RESET (same nonce — bit-identical idempotent).
-        val dup = buildInboundFrame(fx, rIn = 1, ack = ResetCrypto.ACK_INITIATOR, resetNonce = resetNonce)
-        val outcome = fx.receive.onResetFrame(fx.contactId, dup)
+        val theirNonce = randomNonce()
+        val frame = buildInboundFrame(fx, rIn = 1, ack = ResetCrypto.ACK_INITIATOR, resetNonce = theirNonce)
+        assertSame(ResetReceive.Outcome.FreshReset, fx.receive.onResetFrame(fx.contactId, frame))
 
-        // R unchanged, but a new ack=1 RESET enqueued (convergence ack==0 branch).
-        assertSame(ResetReceive.Outcome.Reacked, outcome)
         val after = db.contactDao().getById(fx.contactId)!!
         assertEquals(1, after.reset_epoch)
-        assertEquals(initialOutbox + 1, outboxCount(fx.contactId))
+        assertArrayEquals(theirNonce, after.reset_nonce)
+        assertEquals(0, after.expecting_ack)
+        assertEquals("our request is gone", PendingOutboundFrameEntity.RESET_ROLE_REPLY, resetRows(fx.contactId).single().reset_role)
+    }
+
+    @Test
+    fun reset_repeatedRequest_repeatsTheReply() = runBlocking {
+        val fx = freshContact(role = Role.ALICE, reset_epoch = 0)
+        val request = buildInboundFrame(fx, rIn = 1, ack = ResetCrypto.ACK_INITIATOR, resetNonce = randomNonce())
+        fx.receive.onResetFrame(fx.contactId, request)
+        val accepted = db.contactDao().getById(fx.contactId)!!
+        val reply = resetRows(fx.contactId).single()
+        db.pendingOutboundFrameDao().postponeRowBlocking(reply.uuid, Long.MAX_VALUE)
+
+        assertSame(ResetReceive.Outcome.Reacked, fx.receive.onResetFrame(fx.contactId, request))
+
+        val repeated = resetRows(fx.contactId).single()
+        assertArrayEquals("the queued reply, not a second one", reply.wrapped_frame, repeated.wrapped_frame)
+        assertEquals("due now", 0L, repeated.next_attempt_at)
+        val after = db.contactDao().getById(fx.contactId)!!
+        assertArrayEquals("the session is not started over", accepted.rk_wrapped, after.rk_wrapped)
+        assertEquals("a repeat does not use up the daily limit", 1, after.inbound_reset_count_24h)
+
+        // The reply may be gone. A new one gets a fresh nonce: the first reply used the
+        // one of the request, and a second plaintext under the same K_reset would reuse
+        // the pinned AEAD nonce.
+        db.pendingOutboundFrameDao().deleteByUuid(repeated.uuid)
+        assertSame(ResetReceive.Outcome.Reacked, fx.receive.onResetFrame(fx.contactId, request))
+        val rebuilt = decodeOutbox(fx, resetRows(fx.contactId).single())
+        assertEquals(ResetCrypto.ACK_ACKNOWLEDGER, rebuilt.ackByte)
+        assertNotEquals(after.reset_nonce!!.toHexLower(), rebuilt.resetNonce.toHexLower())
+    }
+
+    /**
+     * An honest peer never does this. Accepting it would need two prekey rows for one
+     * epoch, and the failing insert would make the frame come back again and again.
+     */
+    @Test
+    fun reset_sealedWithThePrekeyOfItsOwnEpoch_isRefused() = runBlocking {
+        val fx = freshContact(role = Role.BOB, reset_epoch = 0)
+        fx.receive.onResetFrame(
+            fx.contactId, buildInboundFrame(fx, rIn = 1, ack = ResetCrypto.ACK_INITIATOR, resetNonce = randomNonce())
+        )
+        val rootKey = currentRk(fx.contactId)
+        val sameEpoch = buildInboundFrame(fx, rIn = 1, ack = ResetCrypto.ACK_INITIATOR, resetNonce = randomNonce())
+        assertSame(ResetReceive.Outcome.AeadFailure, fx.receive.onResetFrame(fx.contactId, sameEpoch))
+        assertArrayEquals(rootKey, currentRk(fx.contactId))
+    }
+
+    /** While the peer may not have our reply, it still asks with the prekey from before. */
+    @Test
+    fun reset_previousPrekey_doesNotExpireBeforeTheReplyIsConfirmed() = runBlocking {
+        val fx = freshContact(role = Role.ALICE, reset_epoch = 0)
+        val request = buildInboundFrame(fx, rIn = 1, ack = ResetCrypto.ACK_INITIATOR, resetNonce = randomNonce())
+        // The peer never gets our reply and starts over, so still with the old prekey.
+        val next = buildInboundFrame(fx, rIn = 2, ack = ResetCrypto.ACK_INITIATOR, resetNonce = randomNonce())
+        fx.receive.onResetFrame(fx.contactId, request)
+        val previous = db.prekeyEpochDao().byStatusBlocking(fx.contactId, PrekeyEpochEntity.STATUS_PREVIOUS)!!
+        assertEquals(0, previous.epoch)
+        assertNull(previous.expires_at)
+
+        assertSame(ResetReceive.Outcome.FreshReset, fx.receive.onResetFrame(fx.contactId, next))
+        val prekeys = db.prekeyEpochDao().all(fx.contactId).associate { it.status to it.epoch }
+        assertEquals(mapOf(PrekeyEpochEntity.STATUS_PREVIOUS to 0, PrekeyEpochEntity.STATUS_ACTIVE to 2), prekeys)
     }
 
     // ----- AEAD failure / direction binding -----
@@ -667,6 +706,11 @@ class ResetReceiveTest {
     private fun outboxCount(contactId: String): Int =
         runBlocking { db.pendingOutboundFrameDao().countForContact(contactId) }
 
+    private fun outboxRows(contactId: String, frameKind: Int): List<PendingOutboundFrameEntity> =
+        runBlocking { db.pendingOutboundFrameDao().getByContact(contactId) }.filter { it.frame_kind == frameKind }
+
+    private fun resetRows(contactId: String) = outboxRows(contactId, PendingOutboundFrameEntity.FRAME_KIND_RESET)
+
     /** Decode + open one of our outbound RESET rows so we can inspect what we sent. */
     private fun decodeOutbox(fx: Fixture, row: PendingOutboundFrameEntity): DecodedAck {
         val wire = wrapMac.unwrapAndVerify(
@@ -679,8 +723,7 @@ class ResetReceiveTest {
         // SAME prekeySS that opened the inbound. After applyFreshReset rotates
         // active → previous, decoding the outbound needs the previous row's
         // prekeySS (active was just regenerated and doesn't match). For paths
-        // that don't rotate (manualResetInitiate's outbound; applyConvergence's
-        // re-ack), active is still right. Mirror production's §6.5 fallback:
+        // that don't rotate (manualResetInitiate's outbound), active is still right. Mirror production's §6.5 fallback:
         // try active first, then previous.
         val pt = tryDecodeOutbox(fx, frame, resetNonce, rOut, PrekeyEpochEntity.STATUS_ACTIVE)
             ?: tryDecodeOutbox(fx, frame, resetNonce, rOut, PrekeyEpochEntity.STATUS_PREVIOUS)

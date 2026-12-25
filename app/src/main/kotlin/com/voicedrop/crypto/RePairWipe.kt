@@ -1,6 +1,7 @@
 package com.voicedrop.crypto
 
 import com.voicedrop.storage.AppDatabase
+import com.voicedrop.storage.PendingOutboundFrameEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -24,8 +25,10 @@ import java.util.concurrent.Callable
  *   - **Messages preserved**: the user already owns the decrypted plaintext
  *     and the `messages` table sits independently of the ratchet — leaving
  *     it alone matches the §6.5 contract.
+ *   - **Unconfirmed messages stay queued**: they are encrypted again once the new
+ *     pairing can send. Receipts and resets of the old session are deleted.
  *   - **One Room transaction**: ratchet column clear + skipped-key delete +
- *     outbox delete + `pending_repair=1` flip commit atomically. A crash
+ *     outbox changes + `pending_repair=1` flip commit atomically. A crash
  *     mid-wipe leaves the contact either fully wiped or unchanged.
  *   - **Per-contact mutex held**: serializes against in-flight DR7 encrypts /
  *     DR8 decrypts / DR13 resets. They will see either pre- or post-wipe state.
@@ -65,10 +68,14 @@ class RePairWipe(
             "DELETE FROM skipped_message_keys WHERE contact_id = ?",
             arrayOf<Any>(contactId)
         )
-        raw.execSQL(
-            "DELETE FROM pending_outbound_frames WHERE contact_id = ?",
-            arrayOf<Any>(contactId)
-        )
+        // Messages that were not confirmed yet are encrypted for the new session, with the
+        // same UUID, so the peer shows one that did arrive only once. Their history rows
+        // would otherwise stay "sending" for good.
+        val outbox = db.pendingOutboundFrameDao()
+        outbox.deleteKindBlocking(contactId, PendingOutboundFrameEntity.FRAME_KIND_RECEIPT)
+        outbox.deleteKindBlocking(contactId, PendingOutboundFrameEntity.FRAME_KIND_RESET)
+        outbox.deletePayloadKindBlocking(contactId, MessagePayload.KIND_HELLO.toInt())
+        outbox.markDataForSealingBlocking(contactId)
         raw.execSQL(
             "DELETE FROM prekey_epochs WHERE contact_id = ?",
             arrayOf<Any>(contactId)
@@ -86,7 +93,7 @@ class RePairWipe(
                 "cks_wrapped = NULL, cks_hmac = NULL, " +
                 "ckr_wrapped = NULL, ckr_hmac = NULL, " +
                 "ns = 0, nr = 0, pn = 0, " +
-                "reset_epoch = 0, reset_nonce = NULL, expecting_ack = 0, " +
+                "reset_epoch = 0, reset_nonce = NULL, expecting_ack = 0, reset_started_at = 0, " +
                 "auto_reset_window_start = 0, auto_reset_count_24h = 0, last_auto_reset_at = 0, " +
                 "inbound_reset_window_start = 0, inbound_reset_count_24h = 0, " +
                 "budget_exhausted_until = 0, " +

@@ -94,6 +94,22 @@ class OutboxSchedulerTest {
         assertEquals("within the same moment", 0L, currentTime)
     }
 
+    @Test
+    fun `two connected phones finish a reset by themselves`() = runTest {
+        val (one, other) = pairedPhones()
+        val scheduler = startScheduler(one) { other.deliver(it) }
+        startScheduler(other) { one.deliver(it) }
+
+        one.sendNow("before the reset")
+        runBlocking { one.resetReceive.manualResetInitiate(one.peerId) }
+        scheduler.wakeAll() // what the reset dialog asks the service to do
+        runCurrent()
+
+        assertEquals(listOf("before the reset"), runBlocking { other.inboundTexts() })
+        assertEquals(0, runBlocking { one.outboxRows() + other.outboxRows() }.size)
+        assertEquals("within the same moment", 0L, currentTime)
+    }
+
     /** Decision 2, finding B: 30 tries used to be over in less than an hour. */
     @Test
     fun `a message survives a day offline and arrives when the peer is back`() = runTest {
@@ -182,6 +198,20 @@ class OutboxSchedulerTest {
         assertTrue("tried ${triedAt.size} times", triedAt.size in 1..2)
         advanceTimeBy(5_001)
         assertEquals("again after 5 s", currentTime / 1000, triedAt.last() / 1000)
+    }
+
+    /** A frame from the contact or a new message to another one says nothing about the way to it. */
+    @Test
+    fun `waking up with nothing due does not start the waits over`() = runTest {
+        val (one, _) = pairedPhones()
+        val triedAt = mutableListOf<Long>()
+        val scheduler = startScheduler(one) { triedAt += currentTime / 1000; Handover.NONE }
+        one.sendNow("hi")
+        advanceTimeBy(HOUR)
+        triedAt.clear()
+        scheduler.wake(one.peerId)
+        advanceTimeBy(HOUR)
+        assertEquals("every 15 minutes, as before", listOf(4155L, 5055L, 5955L, 6855L), triedAt)
     }
 
     @Test

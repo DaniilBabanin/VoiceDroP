@@ -90,7 +90,8 @@ class AutoResetTrigger(
             }
             is GateOutcome.Fire -> {
                 eventLog("reset.structural contact=$contactId attempt=${gate.attemptNumber} cause=${cause?.javaClass?.simpleName ?: "null"}")
-                val outcome = resetReceive.manualResetInitiate(contactId)
+                // The state of the current epoch is damaged, so repeating its request cannot help.
+                val outcome = resetReceive.manualResetInitiate(contactId, forceNewEpoch = true)
                 Decision.Triggered(outcome)
             }
         }

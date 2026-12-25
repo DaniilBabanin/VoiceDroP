@@ -59,6 +59,7 @@ class RatchetDecryptAndPersist(
 ) {
 
     private val receiptHandler = ReceiptInboundHandler(db, clock)
+    private val sealer = RatchetSealer(db, wrapMac, ownFingerprint32)
 
     init {
         require(ownFingerprint32.size == 32) { "ownFingerprint32 must be 32 bytes" }
@@ -195,6 +196,13 @@ class RatchetDecryptAndPersist(
                     upsertContactBlocking(contactAfterRecv)
                 }
 
+                if (belongsToCurrentSession(state, frame)) {
+                    confirmResetReply(contactId, now)
+                    if (mustAnswerGreeting(contact, plaintext, peerFp)) {
+                        sealer.enqueueInsideTxn(contactId, MessagePayload.encodeHello(), newUuid(), now)
+                    }
+                }
+
                 enforceSkippedCap(contactId)
                 Result.Delivered(plaintext, frame.uuid)
             }
@@ -243,9 +251,36 @@ class RatchetDecryptAndPersist(
         } else if (openedAgain) {
             upsertContactBlocking(RatchetStatePersistence.saveRatchetState(contact, state, wrapMac))
         }
-        if (openedAgain) enforceSkippedCap(contact.id)
+        if (openedAgain) {
+            if (belongsToCurrentSession(state, frame)) confirmResetReply(contact.id, now)
+            enforceSkippedCap(contact.id)
+        }
         return Result.DuplicateData
     }
+
+    /** False for a late frame of a session before the last reset, opened with a skipped key. */
+    private fun belongsToCurrentSession(state: RatchetState, frame: FrameCodec.DecodedFrame): Boolean =
+        state.dhrPub.contentEquals(frame.dhPub)
+
+    /**
+     * The peer sent DATA in the current session. If we accepted a reset, it has our reply:
+     * no need to repeat that, nor to keep the old prekey for another request.
+     */
+    private fun confirmResetReply(contactId: String, now: Long) {
+        db.pendingOutboundFrameDao().deleteResetRoleBlocking(contactId, PendingOutboundFrameEntity.RESET_ROLE_REPLY)
+        db.prekeyEpochDao().startPreviousExpiryBlocking(contactId, now + ResetReceive.PREVIOUS_TTL_MS)
+    }
+
+    /**
+     * After a reset the higher fingerprint answers a HELLO with one of its own, which
+     * confirms the reply of a peer that accepted our reset. The lower one never answers,
+     * so this cannot go back and forth. While we still wait for the reply, we cannot
+     * send; [ResetReceive] greets when it arrives.
+     */
+    private fun mustAnswerGreeting(contact: ContactEntity, plaintext: ByteArray, peerFp: ByteArray): Boolean =
+        MessagePayload.kindOf(plaintext) == MessagePayload.KIND_HELLO.toInt() &&
+            contact.reset_epoch > 0 && contact.expecting_ack == 0 &&
+            bytesToHex(ownFingerprint32) > bytesToHex(peerFp)
 
     /**
      * After a reset the sender encrypts an unconfirmed message again, with the same

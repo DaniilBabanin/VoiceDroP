@@ -177,8 +177,8 @@ class PrekeyEpochsLifecycleTest {
     // =========================================================================
 
     /**
-     * Bob processes Alice's ack=0 RESET. His active(0) → previous(0) with
-     * expires_at set; a new active(1) row is inserted with peer_pub = Alice's
+     * Bob processes Alice's ack=0 RESET. His active(0) → previous(0) without an
+     * expiry date; a new active(1) row is inserted with peer_pub = Alice's
      * stagedPrekeyPub from the wire frame. Transition is atomic (one txn).
      */
     @Test
@@ -208,12 +208,12 @@ class PrekeyEpochsLifecycleTest {
             val outcome = bobReceive.onResetFrame(pair.bobContactId, decoded)
             assertEquals(ResetReceive.Outcome.FreshReset, outcome)
 
-            // Bob's old active(0) must be demoted to previous(0) with expires_at set.
+            // Bob's old active(0) must be demoted to previous(0). It does not expire before
+            // Alice uses the new session: until then she may need it for another request.
             val prev = bobDb.prekeyEpochDao().byStatus(pair.bobContactId, PrekeyEpochEntity.STATUS_PREVIOUS)
             assertNotNull("Bob's previous(0) must exist after fresh-receive", prev)
             assertEquals(0, prev!!.epoch)
-            assertNotNull("previous.expires_at must be set", prev.expires_at)
-            assertTrue("previous.expires_at must be in the future", prev.expires_at!! > 0L)
+            assertNull("previous must not expire before the reply is confirmed", prev.expires_at)
 
             // Bob's new active(1) must exist with peer_pub set.
             val active = bobDb.prekeyEpochDao().byStatus(pair.bobContactId, PrekeyEpochEntity.STATUS_ACTIVE)
@@ -306,8 +306,8 @@ class PrekeyEpochsLifecycleTest {
      * After Alice's convergence ack (test 4 state: Alice has active(1)+previous(0)),
      * replay Alice's original ack=0 RESET frame through Bob again. The production
      * code's active→previous AEAD fallback must handle the retransmit without
-     * changing row state (idempotent) and return Reacked (the else branch of
-     * applyConvergence — re-ack with the persisted nonce, keyed under previous.prekeySS).
+     * changing row state (idempotent) and return Reacked: the queued reply, keyed under
+     * previous.prekeySS, is due again.
      *
      * We verify idempotency by asserting Bob's row shapes are unchanged from the
      * post-test-3 state.
@@ -354,7 +354,6 @@ class PrekeyEpochsLifecycleTest {
             // Bob is now on active(1); active-slot AEAD will fail (different prekeySS
             // epoch); previous(0) fallback must succeed.
             val retransmitOutcome = bobReceive.onResetFrame(pair.bobContactId, aliceAck0Decoded)
-            // The retransmit hits applyConvergence's else branch (re-ack) — Reacked.
             assertEquals(ResetReceive.Outcome.Reacked, retransmitOutcome)
 
             // Row shapes must be identical to post-first-processing state: no new promotions.
@@ -371,22 +370,12 @@ class PrekeyEpochsLifecycleTest {
             val all = bobDb.prekeyEpochDao().all(pair.bobContactId)
             assertEquals(2, all.size)
 
-            // §7.3 — the re-ack enqueued by the Reacked path must be keyed under
-            // previous.prekeySS, NOT active.prekeySS.
-            //
-            // applyFreshReset (first call) enqueues an ack=1 then deleteResetOutboxRows
-            // is NOT called by applyConvergence's else branch (retransmit path) — it just
-            // appends a second row. So after the retransmit there are >= 2 RESET rows;
-            // the last one (ordered by created_at ASC) is the re-ack.
+            // §7.3 — the reply must be keyed under previous.prekeySS, NOT active.prekeySS.
+            // It is still queued, so the retransmit does not add a second one.
             val allOutboxRows = bobDb.pendingOutboundFrameDao().getByContact(pair.bobContactId)
             val resetOutboxRows = allOutboxRows
                 .filter { it.frame_kind == PendingOutboundFrameEntity.FRAME_KIND_RESET }
-            assertTrue(
-                "Re-enqueued ack=1 outbox row must exist after retransmit (expected >= 2 RESET rows)",
-                resetOutboxRows.size >= 2
-            )
-            // The last row in created_at-ASC order is the re-ack inserted by the retransmit.
-            val reAckOutboxRow = resetOutboxRows.last()
+            val reAckOutboxRow = resetOutboxRows.single()
             val reAckWire = km.unwrapAndVerify(
                 "pending_outbound_frames.wrapped_frame",
                 reAckOutboxRow.uuid,
@@ -649,8 +638,8 @@ class PrekeyEpochsLifecycleTest {
             assertNotNull("Bob's active(2) must exist after cycle-2 FreshReset", bobActive2)
             assertEquals(2, bobActive2!!.epoch)
 
-            // Feed Bob's cycle-2 ACK into Alice. Alice's applyConvergence Acknowledged
-            // branch: active(1)→previous(1), pending(2)→active(2).
+            // Feed Bob's cycle-2 ACK into Alice. Acknowledged:
+            // active(1)→previous(1), pending(2)→active(2).
             val bobWire2 = extractResetWireFromOutbox(bobDb, pair.bobContactId, km)
             val aliceCycle2Outcome = aliceReceive.onResetFrame(
                 pair.aliceContactId,
@@ -680,18 +669,17 @@ class PrekeyEpochsLifecycleTest {
     }
 
     // =========================================================================
-    // 9. concurrentInit_leavesOrphanedPending_wipedOnNextRBump
+    // 9. concurrentInit_lowerSideWins_andOrphanedPendingIsWiped
     // =========================================================================
 
     /**
      * Both sides call manualResetInitiate before either receives the other's frame.
-     * Per §6.4a, concurrent-init routes to applyConvergence's else branch (ack=0,
-     * same R, expecting_ack=1) — no promotion on either side. Both retain
-     * active(R) + pending(R+1, peer_pub=NULL). When either side then initiates again
-     * (R+2), §6.6 wipes the orphaned pending(R+1) and inserts pending(R+2).
+     * The request of the lower fingerprint (Alice) wins: Bob adopts it and drops his own
+     * pending(1), Alice keeps hers. If Alice then forces a new epoch, §6.6 wipes her
+     * orphaned pending(1) and inserts pending(2).
      */
     @Test
-    fun concurrentInit_leavesOrphanedPending_wipedOnNextRBump() = runBlocking {
+    fun concurrentInit_lowerSideWins_andOrphanedPendingIsWiped() = runBlocking {
         val pair = makeContactPair()
 
         val aliceDb = db
@@ -710,57 +698,29 @@ class PrekeyEpochsLifecycleTest {
             // Both initiate concurrently — neither has seen the other's frame yet.
             aliceReceive.manualResetInitiate(pair.aliceContactId)
             bobReceive.manualResetInitiate(pair.bobContactId)
-
-            // Capture both ack=0 frames before cross-feeding.
             val aliceWire = extractResetWireFromOutbox(aliceDb, pair.aliceContactId, km)
             val bobWire = extractResetWireFromOutbox(bobDb, pair.bobContactId, km)
 
-            // Feed Alice's ack=0 into Bob. Bob is already at R=1 with expecting_ack=1
-            // → routes to applyConvergence else branch → Reacked, no promotion.
             val bobOutcome = bobReceive.onResetFrame(pair.bobContactId,
                 (FrameCodec.decode(aliceWire) as FrameCodec.DecodeResult.Ok).frame)
-            assertEquals("Concurrent-init must Reack, not FreshReset", ResetReceive.Outcome.Reacked, bobOutcome)
-
-            // Feed Bob's ack=0 into Alice — same symmetric result.
+            assertEquals(ResetReceive.Outcome.FreshReset, bobOutcome)
             val aliceOutcome = aliceReceive.onResetFrame(pair.aliceContactId,
                 (FrameCodec.decode(bobWire) as FrameCodec.DecodeResult.Ok).frame)
-            assertEquals("Concurrent-init must Reack on Alice too", ResetReceive.Outcome.Reacked, aliceOutcome)
+            assertEquals(ResetReceive.Outcome.KeptOwnReset, aliceOutcome)
 
-            // After concurrent-init: each side has active(0) + pending(1, peer_pub=NULL).
-            val aliceActive = dao.byStatus(pair.aliceContactId, PrekeyEpochEntity.STATUS_ACTIVE)
-            val alicePending = dao.byStatus(pair.aliceContactId, PrekeyEpochEntity.STATUS_PENDING)
-            assertNotNull("Alice: active(0) preserved", aliceActive)
-            assertEquals(0, aliceActive!!.epoch)
-            assertNotNull("Alice: pending(1) preserved (orphaned)", alicePending)
-            assertEquals(1, alicePending!!.epoch)
-            assertNull("Alice: pending(1).peer_pub still null (no promotion)", alicePending.peer_pub)
+            assertEquals("Alice: active(0) + pending(1)",
+                mapOf(0 to PrekeyEpochEntity.STATUS_ACTIVE, 1 to PrekeyEpochEntity.STATUS_PENDING),
+                dao.all(pair.aliceContactId).associate { it.epoch to it.status })
+            assertEquals("Bob: previous(0) + active(1), his own pending(1) is gone",
+                mapOf(0 to PrekeyEpochEntity.STATUS_PREVIOUS, 1 to PrekeyEpochEntity.STATUS_ACTIVE),
+                bobDb.prekeyEpochDao().all(pair.bobContactId).associate { it.epoch to it.status })
 
-            val bobActive = bobDb.prekeyEpochDao().byStatus(pair.bobContactId, PrekeyEpochEntity.STATUS_ACTIVE)
-            val bobPending = bobDb.prekeyEpochDao().byStatus(pair.bobContactId, PrekeyEpochEntity.STATUS_PENDING)
-            assertNotNull("Bob: active(0) preserved", bobActive)
-            assertEquals(0, bobActive!!.epoch)
-            assertNotNull("Bob: pending(1) preserved (orphaned)", bobPending)
-            assertEquals(1, bobPending!!.epoch)
-            assertNull("Bob: pending(1).peer_pub still null (no promotion)", bobPending.peer_pub)
-
-            // Now Alice initiates again at R=2. §6.6 must wipe orphaned pending(1).
-            val cycle2 = aliceReceive.manualResetInitiate(pair.aliceContactId)
+            val cycle2 = aliceReceive.manualResetInitiate(pair.aliceContactId, forceNewEpoch = true)
             assertEquals(ResetReceive.Outcome.InitiatedReset, cycle2)
-
-            // pending(1) must be gone — wiped by §6.6.
-            assertNull("Alice: orphaned pending(1) wiped on R+2 initiation",
-                dao.byEpoch(pair.aliceContactId, 1))
-
-            // pending(2) must exist (the fresh initiation).
-            val pending2 = dao.byStatus(pair.aliceContactId, PrekeyEpochEntity.STATUS_PENDING)
-            assertNotNull("Alice: pending(2) inserted for R+2 cycle", pending2)
-            assertEquals(2, pending2!!.epoch)
-            assertNull("pending(2).peer_pub must be null", pending2.peer_pub)
-
-            // active(0) still present — no promotion yet.
-            val activeStill = dao.byStatus(pair.aliceContactId, PrekeyEpochEntity.STATUS_ACTIVE)
-            assertNotNull("Alice: active(0) still present", activeStill)
-            assertEquals(0, activeStill!!.epoch)
+            assertEquals("Alice: active(0) + pending(2), pending(1) wiped",
+                mapOf(0 to PrekeyEpochEntity.STATUS_ACTIVE, 2 to PrekeyEpochEntity.STATUS_PENDING),
+                dao.all(pair.aliceContactId).associate { it.epoch to it.status })
+            assertNull("pending(2).peer_pub must be null", dao.byEpoch(pair.aliceContactId, 2)!!.peer_pub)
         } finally {
             bobDb.close()
         }
@@ -992,8 +952,7 @@ class PrekeyEpochsLifecycleTest {
     /**
      * Unwrap and return the wire bytes of the most-recently-enqueued RESET outbox row for
      * [contactId]. Rows are returned in created_at ASC order by the DAO, so `.last()` is the
-     * newest. Using `.last()` instead of `.single()` tolerates states where multiple RESET rows
-     * are present (e.g. Reacked, where applyConvergence re-enqueues without pruning first).
+     * newest: a side that asks for a new reset keeps its unconfirmed reply to an older one.
      */
     private suspend fun extractResetWireFromOutbox(
         db: AppDatabase,

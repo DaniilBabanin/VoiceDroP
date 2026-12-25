@@ -198,4 +198,27 @@ class RelayMailboxTest {
         advanceTimeBy(80_001)
         assertTrue(relay.stored.isEmpty())
     }
+
+    @Test
+    fun `between two phones, a message that overtook the reset reply is read`() = runTest {
+        val clock = TestClock()
+        val (alice, bob) = runBlocking { TestPhone.pair(clock) }.also { phones += it.toList() }
+        val relay = FakeRelay(pageSize = 1)
+        runBlocking {
+            bob.resetReceive.manualResetInitiate(bob.peerId)
+            alice.receive(bob.takeOutbox(FRAME_KIND_RESET).single())
+            clock.now += 1_000
+            // The higher ids come later, so the pages bring the message before the reply.
+            relay.store(alice.send(TestPhone.voice()), id = "a".repeat(64))
+            relay.store(alice.takeOutbox(FRAME_KIND_RESET).single(), id = "b".repeat(64))
+        }
+        val mailbox = start(relay) { bytes, lastTry -> runBlocking { bob.receive(bytes, lastTry) } }
+
+        mailbox.wake()
+        runCurrent()
+
+        assertEquals(1, runBlocking { bob.messages() }.size)
+        assertEquals(0, runBlocking { bob.contact() }.consecutive_aead_failures)
+        assertTrue(relay.stored.isEmpty())
+    }
 }
