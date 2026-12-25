@@ -6,6 +6,7 @@ import com.voicedrop.storage.MessageEntity
 import com.voicedrop.storage.OutboxMaintenance
 import com.voicedrop.storage.PendingOutboundFrameEntity.Companion.FRAME_KIND_DATA
 import com.voicedrop.storage.PendingOutboundFrameEntity.Companion.FRAME_KIND_RECEIPT
+import com.voicedrop.storage.TransportType
 import com.voicedrop.testing.TestClock
 import com.voicedrop.testing.TestPhone
 import com.voicedrop.util.MessageIds
@@ -156,6 +157,29 @@ class InboundFrameProcessorTest {
         bob.messagesDir.delete()
         assertEquals(FrameOutcome.DONE, bob.receive(frame))
         assertEquals(1, bob.messages().size)
+    }
+
+    @Test
+    fun `a frame id already used by another contact cannot replace that message`() = runBlocking {
+        val frame = alice.send(TestPhone.voice("forged"))
+        val messageId = MessageIds.inbound(frameUuid(frame))
+        val audio = File(bob.messagesDir, "$messageId.opus").apply { writeText("original") }
+        val other = bob.contact().copy(id = "other")
+        bob.db.contactDao().upsert(other)
+        bob.db.messageDao().insert(
+            MessageEntity(
+                uuid = messageId, contactId = other.id, direction = MessageEntity.DIRECTION_INBOUND,
+                state = MessageEntity.STATE_DELIVERED, transport = TransportType.RELAY,
+                encryptedFilePath = audio.absolutePath, durationMs = 1, deleteAfterMs = 0L, scheduledDeleteAt = 0L,
+                transcription = null, createdAt = 1L, sentAt = 0L, deliveredAt = 1L
+            )
+        )
+
+        assertEquals("not offered forever", FrameOutcome.DONE, bob.receive(frame))
+
+        assertEquals("original", audio.readText())
+        assertEquals("other", bob.db.messageDao().getByUuid(messageId)!!.contactId)
+        assertTrue(bob.notifiedMessageIds.isEmpty())
     }
 
     @Test

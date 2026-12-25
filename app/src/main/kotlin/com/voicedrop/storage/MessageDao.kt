@@ -80,6 +80,9 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE state = ${MessageEntity.STATE_OUTBOX} AND createdAt < :olderThanMs")
     suspend fun getExpiredOutbox(olderThanMs: Long): List<MessageEntity>
 
+    @Query("SELECT EXISTS(SELECT 1 FROM messages WHERE uuid = :uuid)")
+    fun existsBlocking(uuid: String): Boolean
+
     @Query("SELECT * FROM messages WHERE uuid = :uuid")
     suspend fun getByUuid(uuid: String): MessageEntity?
 

@@ -208,8 +208,14 @@ class InboundFrameProcessor(
         wireTimestampMs: Long,
         contact: ContactEntity,
         transport: TransportType
-    ): MessageEntity {
+    ): MessageEntity? {
         val messageId = MessageIds.inbound(frameUuid)
+        // The peer chose the id. Checked before writing, so that it cannot replace the
+        // audio of a message from someone else.
+        if (db.messageDao().existsBlocking(messageId)) {
+            Log.w(TAG, "message id ${messageId.take(8)} is taken, voice from ${contact.id.take(8)} dropped")
+            return null
+        }
         messagesDir.mkdirs()
         val opusFile = File(messagesDir, "$messageId.opus")
         // Plaintext audio at rest (dr17.5 decision 2b — trusts Android FS encryption).
@@ -244,8 +250,12 @@ class InboundFrameProcessor(
             return
         }
         when (parsed) {
-            is MessagePayload.Parsed.Voice ->
-                notifier.notifyIncoming(contact, MessageIds.inbound(result.frameUuid), parsed.durationMs)
+            is MessagePayload.Parsed.Voice -> {
+                val messageId = MessageIds.inbound(result.frameUuid)
+                if (db.messageDao().getByUuid(messageId)?.contactId == contact.id) {
+                    notifier.notifyIncoming(contact, messageId, parsed.durationMs)
+                }
+            }
             is MessagePayload.Parsed.Delete -> {
                 // Refcount before wiping, so audio still referenced by another row (or by
                 // a retraction that did not match) survives.
