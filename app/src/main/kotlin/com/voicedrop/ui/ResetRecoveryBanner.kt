@@ -8,6 +8,7 @@ import com.voicedrop.storage.PendingOutboundFrameDao
 import com.voicedrop.storage.MessageRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -18,7 +19,7 @@ import kotlinx.coroutines.withContext
  * stuck. That rule depends on `now`, not on a row changing, so no Room observer covers
  * it — this polls instead, at the same cadence as [ContactListActivity]'s AEAD banner
  * (reasoned, not measured, 2026-12-25: fast enough the banner tracks reality, cheap
- * enough to run for as long as the screen is open).
+ * enough to run while the screen is visible).
  */
 class ResetRecoveryBanner(
     rootView: View,
@@ -36,15 +37,22 @@ class ResetRecoveryBanner(
         repairButton.setOnClickListener { onRepair() }
     }
 
-    /** Starts polling. Cancelled along with [scope], e.g. on the host activity's onDestroy. */
+    private var polling: Job? = null
+
+    /** Call when the screen becomes visible, and [stop] when it is hidden. */
     fun start() {
-        scope.launch {
+        polling?.cancel()
+        polling = scope.launch {
             while (true) {
                 val show = shouldShowResetRecoveryBanner(repository, outboxDao, contactId, clock())
                 root.visibility = if (show) View.VISIBLE else View.GONE
                 delay(POLL_INTERVAL_MS)
             }
         }
+    }
+
+    fun stop() {
+        polling?.cancel()
     }
 
     companion object {

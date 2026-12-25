@@ -18,7 +18,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 /**
- * Manual retry (plan phase 4) across two real phones: it must reuse the message's own
+ * Manual retry across two real phones: it must reuse the message's own
  * frame UUID so a copy that did arrive is never shown twice, queue exactly once under
  * repeated taps, and wait out a session that cannot send yet.
  */
@@ -119,5 +119,23 @@ class ManualRetryTwoPhonesTest {
 
         assertEquals(1, bob.messages().size)
         assertEquals(listOf("audio"), bob.inboundTexts())
+    }
+
+    @Test
+    fun receiptOfTheFirstCopy_arrivingAfterTheRetry_endsIt() = runBlocking {
+        val (alice, bob) = pair()
+        alice.send(TestPhone.voice("audio"))
+        val uuid = alice.messages().single().uuid
+        alice.flush { bob.receive(it); true }
+        val lateReceipt = bob.takeOutbox(FRAME_KIND_RECEIPT).single()
+
+        clock.now += PendingOutboxReplay.MAX_AGE_MS
+        alice.flush { error("give up by age only") }
+        assertTrue(ManualRetry.retry(alice.db, uuid, clock.now))
+        alice.receive(lateReceipt)
+
+        assertEquals(MessageEntity.DELIVERY_DELIVERED, alice.messages().single().delivery_state)
+        assertEquals("nothing is sent again", 0, alice.outboxRows(FRAME_KIND_DATA).size)
+        assertFalse("nor can it be retried", ManualRetry.retry(alice.db, uuid, clock.now))
     }
 }

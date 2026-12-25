@@ -80,7 +80,7 @@
 
     <!-- DR17.5 W5 — Reset / re-pair affordances in contact detail. -->
     <string name="reset_secure_session">Reset secure session</string>
-    <string name="reset_secure_session_description">Generates a fresh ratchet. The peer will see a reset notification.</string>
+    <string name="reset_secure_session_description">Sets up new encryption keys with this contact. Your messages are kept, and those not delivered yet are sent again.</string>
     <string name="repair_contact_title">Identity key compromised? Re-pair</string>
     <string name="repair_warning">Re-pairing wipes this contact\'s secure-session keys and starts a fresh verification. Your message history with them is kept.</string>
     <string name="reset_initiated">Secure session reset — waiting for peer to acknowledge.</string>

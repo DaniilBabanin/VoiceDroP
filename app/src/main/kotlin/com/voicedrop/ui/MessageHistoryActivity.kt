@@ -52,6 +52,8 @@ class MessageHistoryActivity : AppCompatActivity() {
     // which is Main-confined, so no synchronisation required.
     private var cachedMyIdPub: ByteArray? = null
 
+    private lateinit var resetRecoveryBanner: ResetRecoveryBanner
+
     // Guards showResetSessionConfirm against stacking a second dialog — see
     // maybeOpenResetConfirmFromIntent.
     private var resetSessionConfirmDialog: AlertDialog? = null
@@ -210,17 +212,27 @@ class MessageHistoryActivity : AppCompatActivity() {
         val playbackBannerRoot = findViewById<View>(R.id.banner_playback)
         PlaybackBanner(playbackBannerRoot, repository, scope).bind()
 
-        val resetRecoveryBannerRoot = findViewById<View>(R.id.banner_reset_recovery)
-        ResetRecoveryBanner(
-            rootView = resetRecoveryBannerRoot,
+        resetRecoveryBanner = ResetRecoveryBanner(
+            rootView = findViewById(R.id.banner_reset_recovery),
             repository = repository,
             outboxDao = db.pendingOutboundFrameDao(),
             contactId = contactId,
             scope = scope,
             onRepair = ::showRepairConfirm,
-        ).start()
+        )
 
-        maybeOpenResetConfirmFromIntent(intent)
+        // Not when Android restores the screen: it may hand over the original intent again.
+        if (savedInstanceState == null) maybeOpenResetConfirmFromIntent(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        resetRecoveryBanner.start()
+    }
+
+    override fun onStop() {
+        resetRecoveryBanner.stop()
+        super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {
