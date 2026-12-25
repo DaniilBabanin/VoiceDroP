@@ -17,6 +17,9 @@ class MessageRepository(
 
     suspend fun upsertContact(contact: ContactEntity) = contactDao.upsert(contact)
 
+    suspend fun updateAutoDelete(contactId: String, autoDeleteAfterMs: Long): Int =
+        contactDao.updateAutoDelete(contactId, autoDeleteAfterMs)
+
     suspend fun deleteContact(contact: ContactEntity) = contactDao.delete(contact)
 
     // Messages

@@ -14,6 +14,13 @@ interface ContactDao {
     @Delete
     suspend fun delete(contact: ContactEntity)
 
+    /**
+     * Saves only the timer. A full-row save from the UI would write back session
+     * state read before the dialog opened. Returns 0 when the contact is gone.
+     */
+    @Query("UPDATE contacts SET autoDeleteAfterMs = :autoDeleteAfterMs WHERE id = :id")
+    suspend fun updateAutoDelete(id: String, autoDeleteAfterMs: Long): Int
+
     @Query("SELECT * FROM contacts WHERE id = :id")
     suspend fun getById(id: String): ContactEntity?
 

@@ -71,6 +71,13 @@ data class ContactEntity(
 }
 
 /**
+ * Pairing builds a contact from scratch. On a re-pair, [previous] is the row it
+ * replaces: carry over what the user chose, so the timer does not switch off silently.
+ */
+fun ContactEntity.keepingUserSettingsOf(previous: ContactEntity?): ContactEntity =
+    if (previous == null) this else copy(autoDeleteAfterMs = previous.autoDeleteAfterMs)
+
+/**
  * §3.1 — true iff this row was marked verified AND the stored binding still matches
  * the current pair of identity keys. Returns false on any rotation of either party's
  * identity key — that's the auto-invalidation §3.2 will rely on.

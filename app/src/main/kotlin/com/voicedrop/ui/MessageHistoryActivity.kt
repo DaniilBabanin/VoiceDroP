@@ -468,7 +468,7 @@ class MessageHistoryActivity : AppCompatActivity() {
                 .setSingleChoiceItems(labels, currentIndex) { dialog, which ->
                     val selected = options[which]
                     scope.launch {
-                        repository.upsertContact(contact.copy(autoDeleteAfterMs = selected))
+                        repository.updateAutoDelete(contactId, selected)
                     }
                     dialog.dismiss()
                 }
