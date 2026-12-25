@@ -152,9 +152,11 @@ export class SignalingRoom implements DurableObject {
       if (body.byteLength > MAX_RELAY_BODY) {
         return new Response('Payload Too Large', { status: 413 });
       }
-      const pending = await this.state.storage.list({ prefix: `relay:${recipientFp}:` });
+      // Hash before reading storage: only storage awaits may sit between list()
+      // and put(), or parallel uploads interleave there and pass the cap together.
       const id = toHex(new Uint8Array(await crypto.subtle.digest('SHA-256', body)));
       const storageKey = `relay:${recipientFp}:${id}`;
+      const pending = await this.state.storage.list({ prefix: `relay:${recipientFp}:` });
       // A sender that lost our response retries with identical bytes. That must
       // succeed even at the cap, and must not restart the stored copy's TTL.
       const alreadyStored = pending.has(storageKey);

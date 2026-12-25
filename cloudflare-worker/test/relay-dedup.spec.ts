@@ -34,6 +34,19 @@ describe('duplicate relay uploads', () => {
     expect((await room.upload(bytes(8))).status).toBe(429);
   });
 
+  it('holds the cap when different frames arrive at the same time', async () => {
+    const room = new TestRoom();
+    await room.withStorage(async (storage) => {
+      for (let i = 1; i < PENDING_CAP; i++) {
+        await storage.put(`relay:${room.recipientFp}:filler-${i}`, { d: 'AA==', t: Date.now() });
+      }
+    });
+    const uploads = Array.from({ length: 10 }, (_, i) => room.upload(bytes(i)));
+    const statuses = (await Promise.all(uploads)).map((res) => res.status);
+    expect(statuses.filter((status) => status === 200)).toHaveLength(1);
+    expect((await room.pull()).ids).toHaveLength(PENDING_CAP);
+  });
+
   it('pings the recipient again on a retry', async () => {
     const room = new TestRoom();
     const received = await room.connectRecipient();
