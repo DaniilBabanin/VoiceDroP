@@ -98,6 +98,24 @@ jobs:
             -Pandroid.injected.signing.key.password="voicedrop" \
             --stacktrace
 
+      # Whole-file SHA-256 of the signed APK and AAB, in the format
+      # `sha256sum -c` accepts. This — not the signing certificate, which is
+      # deliberately public (see README) — is the integrity check a user
+      # actually relies on after downloading a release.
+      - name: Compute release checksums
+        id: checksums
+        run: |
+          set -euo pipefail
+          CHECKSUMS=$(tools/release/checksums.sh \
+            app/build/outputs/apk/release/app-release.apk \
+            app/build/outputs/bundle/release/app-release.aab)
+          echo "$CHECKSUMS"
+          {
+            echo "checksums<<EOF_CHECKSUMS"
+            echo "$CHECKSUMS"
+            echo "EOF_CHECKSUMS"
+          } >> "$GITHUB_OUTPUT"
+
       # DR19 §12.3 (interim) — emit dex SHA-256 witnesses for the signed APK.
       # Full reproducible-build enforcement is deferred (see
       # tools/release/DR19-FOLLOWUPS.md §12.3); until then these hashes let an
@@ -135,6 +153,19 @@ jobs:
           generate_release_notes: true
           append_body: true
           body: |
+            ### Verify your download
+
+            The signing keystore is public (see README) — its signature proves this
+            is the official CI build, not that the file wasn't swapped in transit.
+            Check the file you downloaded against these hashes instead:
+
+            ```
+            ${{ steps.checksums.outputs.checksums }}
+            ```
+
+            Save that block as `app-release.sha256` next to the downloaded files and
+            run `sha256sum -c app-release.sha256`.
+
             ### Build integrity (DR19 §12.3)
 
             Signing-cert SHA-256 (pinned in `tools/release/expected-signing-cert.sha256`):
