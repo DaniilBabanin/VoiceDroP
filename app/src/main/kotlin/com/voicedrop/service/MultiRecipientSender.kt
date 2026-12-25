@@ -1,5 +1,6 @@
 package com.voicedrop.service
 
+import com.voicedrop.crypto.FrameTooLarge
 import com.voicedrop.crypto.MessagePayload
 import com.voicedrop.crypto.SentFrame
 import com.voicedrop.storage.MessageEntity
@@ -36,6 +37,8 @@ class MultiRecipientSender(
         val failedRecipientIds: List<String>,
         /** Path of the shared opus blob; null when nothing survived on disk. */
         val sharedPath: String? = null,
+        /** The recording does not fit the relay, for any recipient. */
+        val tooLarge: Boolean = false,
     )
 
     /**
@@ -74,6 +77,7 @@ class MultiRecipientSender(
 
         val successes = mutableListOf<String>()
         val failures = mutableListOf<String>()
+        var tooLarge = false
 
         for (contactId in recipientIds) {
             // Payload bytes are identical across recipients — but we encode per
@@ -106,6 +110,7 @@ class MultiRecipientSender(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
+                if (e is FrameTooLarge) tooLarge = true
                 failures.add(contactId)
             }
         }
@@ -114,9 +119,9 @@ class MultiRecipientSender(
             // No surviving reference to the file — clean it up (plaintext audio,
             // so wipe rather than bare delete).
             MessageRepository.secureDelete(sharedFile)
-            return SendResult(successes, failures, sharedPath = null)
+            return SendResult(successes, failures, sharedPath = null, tooLarge = tooLarge)
         }
 
-        return SendResult(successes, failures, sharedPath = sharedPath)
+        return SendResult(successes, failures, sharedPath = sharedPath, tooLarge = tooLarge)
     }
 }

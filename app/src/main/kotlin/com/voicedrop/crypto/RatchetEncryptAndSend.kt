@@ -63,6 +63,7 @@ class RatchetEncryptAndSend(
      *   - [RatchetStatePersistence.RatchetNotBootstrapped] — pre-bootstrap row.
      *   - [WrapHmacMismatch] — DB tamper on ratchet columns (DR2 §9).
      *   - [WrapBudgetExhausted] — 2^30 wrap budget reached (DR2 §9.5).
+     *   - [FrameTooLarge] — the relay could never carry the frame.
      */
     suspend fun encryptAndSend(
         contactId: String,
@@ -130,6 +131,8 @@ class RatchetEncryptAndSend(
         } finally {
             sendResult.mk.fill(0)
         }
+        // Thrown before anything is saved for good: the transaction rolls back.
+        if (wireBytes.size > MAX_FRAME_BYTES) throw FrameTooLarge(wireBytes.size)
 
         val (wrappedFrame, frameHmac) = wrapMac.wrapAndMac(
             "pending_outbound_frames.wrapped_frame", frameUuid, wireBytes
@@ -227,6 +230,13 @@ class RatchetEncryptAndSend(
     }
 
     companion object {
+        /**
+         * Largest frame the relay can store. Cloudflare limits a key and its value to
+         * 8 MB together (docs read 2026-12-25), and the relay stores base64:
+         * 5.5 MiB becomes 7.69 MB. Same value as MAX_RELAY_BODY in the Worker.
+         */
+        const val MAX_FRAME_BYTES = 5_767_168
+
         // We deliberately do NOT use Room's `withTransaction` coroutine extension —
         // `runInTransaction(Callable {...})` on the IO dispatcher gives us strict
         // "commit completes before .also runs" ordering. See DR7 §8.1.
@@ -259,3 +269,7 @@ class SentFrame(
  */
 class SessionResetInProgress(contactId: String) :
     RuntimeException("ratchet: session reset in progress for contact=$contactId")
+
+/** The sealed frame exceeds [RatchetEncryptAndSend.MAX_FRAME_BYTES]. Nothing was queued. */
+class FrameTooLarge(sizeBytes: Int) :
+    RuntimeException("frame of $sizeBytes bytes is too large for the relay")

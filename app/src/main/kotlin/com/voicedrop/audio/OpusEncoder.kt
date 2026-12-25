@@ -18,7 +18,7 @@ class OpusEncoder {
     fun encode(pcmBytes: ByteArray): ByteArray {
         val buf = ByteBuffer.wrap(pcmBytes).order(ByteOrder.LITTLE_ENDIAN)
         val shorts = ShortArray(pcmBytes.size / 2) { buf.short }
-        val outData = ByteArray(4000)
+        val outData = ByteArray(OpusStreamBuffer.MAX_PACKET_BYTES)
         val outLen = encoder.encode(shorts, 0, shorts.size, outData, 0)
         return outData.copyOf(outLen)
     }
