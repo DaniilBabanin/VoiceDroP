@@ -2,6 +2,8 @@ package com.voicedrop.storage
 
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import com.voicedrop.crypto.MessagePayload
+import com.voicedrop.util.MessageIds
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -167,6 +169,45 @@ class MessageFileRefcountTest {
             assertFalse("iteration $i: file must be gone once both rows are", file.exists())
             assertEquals(0, db.messageDao().countByEncryptedFilePath(path))
         }
+    }
+
+    @Test
+    fun deletingOneContactLeavesAnotherContactsStillQueuedRowAbleToReadTheSharedAudio() = runBlocking {
+        // A fan-out send (MultiRecipientSender): one opus file, one MessageEntity row
+        // per recipient, all sharing the same encryptedFilePath. c2's row is still
+        // queued in pending_outbound_frames (no session yet) — PendingOutboxReplay
+        // would later re-encrypt it straight from that file (only ever for an
+        // OUTBOUND row; this path never touches a received message).
+        val file = File(tmpDir, "fanout.opus").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+        val path = file.absolutePath
+        val c2FrameUuid = ByteArray(16) { it.toByte() }
+        val c2MessageUuid = MessageIds.outbound(c2FrameUuid)
+        repo.insertMessage(makeRow("u1-c1", "c1", path))
+        repo.insertMessage(makeRow(c2MessageUuid, "c2", path))
+        db.pendingOutboundFrameDao().insert(
+            PendingOutboundFrameEntity(
+                uuid = c2FrameUuid,
+                contact_id = "c2",
+                frame_kind = PendingOutboundFrameEntity.FRAME_KIND_DATA,
+                wrapped_frame = ByteArray(0),
+                frame_hmac = ByteArray(0),
+                created_at = 1L,
+                session_epoch = PendingOutboundFrameEntity.SESSION_UNKNOWN,
+                payload_kind = MessagePayload.KIND_VOICE.toInt(),
+            )
+        )
+
+        repo.deleteAllMessagesForContactWithBlobCleanup("c1")
+
+        assertTrue("c2 still references it, so the shared file must survive", file.exists())
+        assertEquals(byteArrayOf(1, 2, 3, 4).toList(), file.readBytes().toList())
+        val c2Message = db.messageDao().getByUuid(c2MessageUuid)
+        assertEquals("c2's row is untouched by deleting c1", path, c2Message?.encryptedFilePath)
+        assertEquals(
+            "c2's queued outbox row is untouched — c1's deletion never joins on it",
+            c2FrameUuid.toList(),
+            db.pendingOutboundFrameDao().getByUuid(c2FrameUuid)?.uuid?.toList()
+        )
     }
 
     @Test

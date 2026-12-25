@@ -68,7 +68,7 @@ class Migration7To8Test {
         assertEquals("falls back to createdAt", 30L, ledger.find(healthy, uuid(2))!!.received_at)
         assertNull("sent messages are not received frames", ledger.find(healthy, uuid(3)))
         assertNull(
-            "decision 4: a soft-deleted row disappears once its frame is in the ledger",
+            "a soft-deleted row disappears once its frame is in the ledger",
             version8.messageDao().getByUuid(inboundId(2))
         )
     }
