@@ -155,20 +155,26 @@ jobs:
           body: |
             ### Verify your download
 
-            The signing keystore is public (see README) — its signature proves this
-            is the official CI build, not that the file wasn't swapped in transit.
-            Check the file you downloaded against these hashes instead:
+            The signing keystore is public (see README), so a valid signature does
+            **not** prove who built this file — anyone holding that keystore can
+            produce one. What identifies the build this repository actually
+            published is the SHA-256 of the files on this release page:
 
             ```
             ${{ steps.checksums.outputs.checksums }}
             ```
 
             Save that block as `app-release.sha256` next to the downloaded files and
-            run `sha256sum -c app-release.sha256`.
+            run `sha256sum --ignore-missing -c app-release.sha256`. You can also
+            build and sign this app yourself from source; the build is not yet
+            verified reproducible, so your own build isn't guaranteed to match
+            these hashes byte-for-byte even when untampered.
 
             ### Build integrity (DR19 §12.3)
 
-            Signing-cert SHA-256 (pinned in `tools/release/expected-signing-cert.sha256`):
+            Signing-cert SHA-256 (pinned in `tools/release/expected-signing-cert.sha256`)
+            — this only shows CI used the expected, publicly-known signing key; it is
+            not proof of authenticity either:
 
             ```
             178eda83348f801bfc6a1e231758002936f9e71b2148a7210d25d98512db175f
