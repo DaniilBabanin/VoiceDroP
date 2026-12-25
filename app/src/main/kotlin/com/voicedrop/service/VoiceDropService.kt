@@ -37,6 +37,7 @@ import com.voicedrop.storage.TransportType
 import com.voicedrop.ui.SettingsActivity.Companion.PREF_RELAY_FALLBACK_ENABLED
 import com.voicedrop.ui.AllWidgetProvider
 import com.voicedrop.ui.VoiceDropWidgetProvider
+import com.voicedrop.util.MessageIds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -45,6 +46,42 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.UUID
+
+/**
+ * Placeholder row for a recipient [MultiRecipientSender] could not reach, so the
+ * audio stays retryable from history. Its own 16 random bytes become the uuid, hex
+ * without dashes like every other outbound row ([MessageIds.outbound]) — not
+ * `UUID.randomUUID().toString()`, which an outbound lookup by uuid never finds again.
+ * A top-level function (not a method) so it is testable without booting the service.
+ */
+internal fun undeliverableRecipientRow(
+    contactId: String,
+    sharedPath: String,
+    durationMs: Int,
+    deleteAfterMs: Long,
+    waveformPeaks: ByteArray,
+    tooLarge: Boolean,
+    now: Long,
+    frameUuid: ByteArray = MessageIds.toBytes(UUID.randomUUID()),
+): MessageEntity = MessageEntity(
+    uuid = MessageIds.outbound(frameUuid),
+    contactId = contactId,
+    direction = MessageEntity.DIRECTION_OUTBOUND,
+    state = MessageEntity.STATE_UNDELIVERABLE,
+    transport = TransportType.UNKNOWN,
+    encryptedFilePath = sharedPath,
+    durationMs = durationMs,
+    deleteAfterMs = deleteAfterMs,
+    scheduledDeleteAt = 0L,
+    transcription = null,
+    createdAt = now,
+    sentAt = 0L,
+    deliveredAt = 0L,
+    // Too-large is a permanent, non-retryable status; any other failure can be retried
+    // once ManualRetry queues it again (its own delivery_state stays PENDING for that).
+    delivery_state = if (tooLarge) MessageEntity.DELIVERY_TOO_LARGE else MessageEntity.DELIVERY_PENDING,
+    waveformPeaks = waveformPeaks,
+)
 
 class VoiceDropService : Service() {
 
@@ -341,28 +378,22 @@ class VoiceDropService : Service() {
 
         if (result.failedRecipientIds.isNotEmpty()) {
             // Partial failure was previously silent and unrecoverable (no
-            // row, no retry, no feedback unless ALL failed). Persist an
-            // UNDELIVERABLE row per failed recipient so the failure shows
-            // in history, and name the failed contacts in the toast.
+            // row, no retry, no feedback unless ALL failed). Persist a
+            // failed row per failed recipient so the failure shows in
+            // history and can be retried, and name the failed contacts
+            // in the toast.
             if (result.sharedPath != null) {
                 val now = System.currentTimeMillis()
                 for (id in result.failedRecipientIds) {
                     repository.insertMessage(
-                        MessageEntity(
-                            uuid = UUID.randomUUID().toString(),
+                        undeliverableRecipientRow(
                             contactId = id,
-                            direction = MessageEntity.DIRECTION_OUTBOUND,
-                            state = MessageEntity.STATE_UNDELIVERABLE,
-                            transport = TransportType.UNKNOWN,
-                            encryptedFilePath = result.sharedPath,
+                            sharedPath = result.sharedPath,
                             durationMs = durationMs,
                             deleteAfterMs = deleteAfterMsByContact[id] ?: 0L,
-                            scheduledDeleteAt = 0L,
-                            transcription = null,
-                            createdAt = now,
-                            sentAt = 0L,
-                            deliveredAt = 0L,
                             waveformPeaks = waveformPeaks,
+                            tooLarge = result.tooLarge,
+                            now = now,
                         )
                     )
                 }
@@ -370,9 +401,9 @@ class VoiceDropService : Service() {
             val toastText = if (result.tooLarge) {
                 getString(R.string.recording_too_large)
             } else if (result.successfulRecipientIds.isEmpty()) {
-                // All recipients failed: same UX as the legacy single-recipient
-                // AwaitingFirstReceive toast. Concrete cause is in the logs.
-                "Setting up secure channel — try again in a moment"
+                // All recipients failed: the recording is kept (see undeliverableRecipientRow)
+                // so the user can retry it from history instead of losing it.
+                getString(R.string.recording_all_failed)
             } else {
                 val failedNames = result.failedRecipientIds
                     .map { repository.getContact(it)?.name ?: "Contact" }

@@ -124,4 +124,5 @@
     <string name="recording_limit_reached">Recording limit reached (20 minutes). Sending what was recorded.</string>
     <string name="recording_failed">Recording failed. Nothing was sent.</string>
     <string name="recording_too_large">This recording is too large to send.</string>
+    <string name="recording_all_failed">Couldn\'t send. The recording is kept — retry it from the conversation.</string>
 </resources>

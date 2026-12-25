@@ -8,6 +8,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -127,7 +128,7 @@ class MultiRecipientSenderTest {
     }
 
     @Test
-    fun allRecipientsFailingDeletesOrphanOpusFile() = runBlocking {
+    fun allRecipientsFailingKeepsTheOpusFileForRetry() = runBlocking {
         val fake = FakeRatchetSend()
         // Force every contact id to throw.
         val sender = MultiRecipientSender(
@@ -147,8 +148,9 @@ class MultiRecipientSenderTest {
 
         assertTrue(result.successfulRecipientIds.isEmpty())
         assertEquals(listOf("c1", "c2"), result.failedRecipientIds)
-        // No opus files left under tmpDir.
-        assertEquals(emptyList<String>(), tmpDir.listFiles()?.map { it.name } ?: emptyList<String>())
+        // The file must survive so a manual retry can resend it from history.
+        assertNotNull(result.sharedPath)
+        assertTrue(File(result.sharedPath!!).exists())
     }
 
     @Test

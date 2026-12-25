@@ -4,7 +4,6 @@ import com.voicedrop.crypto.FrameTooLarge
 import com.voicedrop.crypto.MessagePayload
 import com.voicedrop.crypto.SentFrame
 import com.voicedrop.storage.MessageEntity
-import com.voicedrop.storage.MessageRepository
 import com.voicedrop.storage.TransportType
 import kotlinx.coroutines.CancellationException
 import java.io.File
@@ -17,8 +16,9 @@ import java.util.UUID
  * Per-recipient failures (typically [com.voicedrop.crypto.AwaitingFirstReceive]
  * for a freshly paired contact, or transient ratchet errors) are logged via
  * the returned [SendResult] but do not abort the broadcast — the surviving
- * recipients still receive the message. If every recipient fails, the orphan
- * opus file is deleted.
+ * recipients still receive the message. If every recipient fails, the audio
+ * stays too: the caller writes a failed row per recipient so the recording can
+ * be retried from history instead of being lost.
  *
  * The class is intentionally framework-light (no Android imports) so it can
  * be unit-tested without spinning up [VoiceDropService].
@@ -115,13 +115,10 @@ class MultiRecipientSender(
             }
         }
 
-        if (successes.isEmpty() && failures.isNotEmpty()) {
-            // No surviving reference to the file — clean it up (plaintext audio,
-            // so wipe rather than bare delete).
-            MessageRepository.secureDelete(sharedFile)
-            return SendResult(successes, failures, sharedPath = null, tooLarge = tooLarge)
-        }
-
+        // Even if every recipient failed, the file stays: the caller writes a failed
+        // row per recipient so the recording is still there to retry from history.
+        // `AutoDeleteWorker.sweepOrphanOpusBlobs` catches it if that row write itself
+        // fails — same zero-refcount sweep that already covers a mid-send crash.
         return SendResult(successes, failures, sharedPath = sharedPath, tooLarge = tooLarge)
     }
 }
