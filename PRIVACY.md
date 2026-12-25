@@ -1,7 +1,7 @@
 # Privacy Policy
 
-**Effective date:** 2026-06-11
-**Version:** 1.2
+**Effective date:** 2026-12-25
+**Version:** 1.3
 **Applies to:** VoiceDrop for Android, all versions through 1.4.x.
 
 VoiceDrop is an account-free, end-to-end-encrypted voice messaging app. There is no developer-operated backend, no telemetry, and no sign-up. This policy describes the data the app stores on your device, the limited metadata that traverses third-party infrastructure during message delivery, and the practical limits of deletion and erasure.
@@ -44,6 +44,7 @@ Everything below stays on your device. Nothing in this section is transmitted to
 - **Contacts** — display name and public keys for each paired contact, in a local Room database.
 - **Per-contact preferences** — auto-delete timer (None / 1 h / 24 h / 7 d), pairing verification state, last-seen timestamps.
 - **Outbox queue** — pending outbound messages waiting for delivery, encrypted with the recipient's key.
+- **Received-frame record** — for each contact, the ID of every voice-message or receipt frame you've opened, the time you received it, and how many times you've resent a receipt for it. This lets the app recognize a message or control signal (including "played" and "delete" notices, which carry no message of their own) that arrives again — a retry, or a redelivery after your acknowledgement was lost — without mistaking it for a decryption failure, even for a message you've since deleted, whose own row no longer exists to check against. Kept for 100 days, including after the message itself is deleted, then removed.
 - **App settings** — your display name, signaling server URL, onboarding state.
 
 VoiceDrop does not transmit to the developer or collect from your device: your Android contact list, location, advertising ID, device identifiers (IMEI, MAC, Android ID), phone number, microphone input outside of recording sessions you initiate, or any usage analytics.
@@ -98,10 +99,10 @@ VoiceDrop encrypts every message with a Double Ratchet: an X25519 DH ratchet fee
 
 When you delete a message on your device, the app:
 
-1. Removes the database row, overwrites the audio file with zeros in place, and unlinks it from the app's private storage. (Note: on flash storage with wear leveling, the overwrite is best-effort — old data may persist on remapped physical blocks. The app does not perform cryptographic erasure of the underlying flash cells.)
-2. Sends a DELETE signal to the peer through the signaling channel, asking the peer's app to do the same.
+1. Removes the message's database row completely, and overwrites its audio file with zeros in place before removing it — unless that same recording was also sent to other contacts, in which case the file is kept on disk until no remaining message row still references it. (Note: on flash storage with wear leveling, the overwrite is best-effort — old data may persist on remapped physical blocks. The app does not perform cryptographic erasure of the underlying flash cells.) The received-frame record described in Section 2 is not affected by deleting a message; it stays on its own 100-day schedule so a redelivery of the deleted message is still recognized.
+2. Sends a DELETE message to the peer — encrypted and queued in your local outbox the same way a voice message is, not as a separate notice on the signaling channel — asking the peer's app to do the same.
 
-The DELETE signal is **best-effort**. If the peer is offline, the signal queues; if the queue is purged or the peer never reconnects to the same signaling URL, the peer's copy is **not deleted**. You should assume that any message you have sent may persist on the recipient's device indefinitely, regardless of your local deletion action.
+The DELETE message is **best-effort**. It is retried like any other queued message, for up to 30 days or 30 attempts, whichever comes first; if the peer doesn't come back online within that window, or has uninstalled the app, the peer's copy is **not deleted**. You should assume that any message you have sent may persist on the recipient's device indefinitely, regardless of your local deletion action.
 
 ---
 
@@ -109,7 +110,7 @@ The DELETE signal is **best-effort**. If the peer is offline, the signal queues;
 
 The per-contact auto-delete timer (None / 1 h / 24 h / 7 d) affects messages your contact has set on **their** copy of the conversation; the timer is enforced on the device that holds the message.
 
-- **Messages you receive:** the timer starts when delivery completes on your device. After the interval elapses, the database row is removed and the encrypted audio file is unlinked, with the same flash-storage caveat described in Section 6.
+- **Messages you receive:** the timer starts when delivery completes on your device. After the interval elapses, the database row is removed and the audio file is unlinked, with the same flash-storage caveat described in Section 6.
 - **Messages you send:** your local outbound copy is **not** auto-deleted. Sent messages remain on your device until you delete them manually or uninstall the app.
 
 You are solely responsible for compliance with any legal hold, e-discovery, regulatory retention, or evidence-preservation obligation that may apply to communications you send or receive. If you are subject to such obligations, set auto-delete to **None** and do not delete messages manually. VoiceDrop is not designed or warranted as a record-keeping system for any regulated communication (including HIPAA, GLBA, SOX, MiFID, or similar regimes).
@@ -167,6 +168,7 @@ Voice recordings may contain protected health information, biometric voiceprints
 | Where | What | How long |
 |---|---|---|
 | Your device | Message audio, contacts, settings | Until you delete a message, the auto-delete timer expires it (receiving side only), you clear app data, or you uninstall. |
+| Your device | Received-frame record (contact, frame ID, time received, receipt-resend count) | 100 days, including after the message itself is deleted. |
 | Your Cloudflare Worker | Relayed ciphertext blobs | Until the recipient acknowledges pickup, or 7 days, whichever comes first. |
 | Cloudflare edge / STUN | IP-level operational logs | Per Cloudflare's published retention policy. |
 | Google STUN | IP-level operational logs | Per Google's published retention policy. |
