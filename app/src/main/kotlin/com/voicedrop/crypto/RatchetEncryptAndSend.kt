@@ -145,13 +145,15 @@ class RatchetEncryptAndSend(
                 wrapped_frame = wrappedFrame,
                 frame_hmac = frameHmac,
                 created_at = now,
-                attempts = 0
+                session_epoch = contact.reset_epoch,
+                payload_kind = MessagePayload.kindOf(plaintext),
+                target_uuid = MessagePayload.targetOf(plaintext)
             )
         )
 
         val frameUuidHex = bytesToHex(frameUuid)
         val message = buildMessage(frameUuidHex, frameUuid, now)
-        if (message != null) insertMessageBlocking(message)
+        if (message != null) db.messageDao().insertBlocking(message)
 
         // State is now committed-on-commit. Caller transmits after the txn returns.
         return SentFrame(
@@ -208,25 +210,6 @@ class RatchetEncryptAndSend(
             arrayOf<Any>(c.id)
         )
         check(rows == 1) { "expected exactly one contact row updated, got $rows for id=${c.id}" }
-    }
-
-    private fun insertMessageBlocking(m: MessageEntity) {
-        val raw = db.openHelper.writableDatabase
-        val vals = android.content.ContentValues().apply {
-            put("uuid", m.uuid); put("contactId", m.contactId)
-            put("direction", m.direction); put("state", m.state)
-            put("transport", m.transport.value)
-            put("encryptedFilePath", m.encryptedFilePath)
-            put("durationMs", m.durationMs)
-            put("deleteAfterMs", m.deleteAfterMs)
-            put("scheduledDeleteAt", m.scheduledDeleteAt)
-            put("transcription", m.transcription)
-            put("createdAt", m.createdAt)
-            put("sentAt", m.sentAt)
-            put("deliveredAt", m.deliveredAt)
-            put("delivery_state", m.delivery_state)
-        }
-        raw.insert("messages", android.database.sqlite.SQLiteDatabase.CONFLICT_ABORT, vals)
     }
 
     companion object {

@@ -31,6 +31,10 @@ import javax.crypto.spec.SecretKeySpec
 class AwaitingFirstReceive :
     RuntimeException("ratchet: cannot encrypt before first receive (Bob role)")
 
+/** The session has no key yet to open what the peer sent; it may be older or newer than ours. */
+class SessionNotReady :
+    RuntimeException("ratchet: cannot decrypt before this session has a sending key")
+
 class SkipLimitExceeded(val gap: Int) :
     RuntimeException("ratchet: receive-skip gap $gap > MAX_SKIP")
 
@@ -399,7 +403,8 @@ object Ratchet {
      *
      * Note `state.dhsPriv` may not be nil here — for Alice, her first send already
      * generated DHs; for Bob, his bootstrap-eph DHs is consumed on his first
-     * receive (this function). Either way `state.dhsPriv` must be non-nil.
+     * receive (this function). It is nil only when Alice has not sent since a
+     * bootstrap or reset, so the frame cannot belong to this session.
      */
     private fun dhRatchetReceive(state: RatchetState, newDhrPub: ByteArray) {
         state.pn = state.ns
@@ -409,7 +414,7 @@ object Ratchet {
         state.dhrPub?.fill(0)
         state.dhrPub = dhrCopy
 
-        val dhsPriv = requireNotNull(state.dhsPriv) { "dhRatchetReceive without DHs.priv" }
+        val dhsPriv = state.dhsPriv ?: throw SessionNotReady()
 
         val dh1 = X25519.computeSharedSecret(dhsPriv, dhrCopy)
         try {

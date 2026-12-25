@@ -10,6 +10,7 @@ import com.voicedrop.storage.ContactEntity
 import com.voicedrop.storage.MessageEntity
 import com.voicedrop.storage.PrekeyEpochEntity
 import com.voicedrop.storage.TransportType
+import com.voicedrop.util.MessageIds
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.Mac
@@ -55,7 +56,7 @@ class PersistenceInvariantsTest {
     // Two DBs — one per device — mirrors production (Alice and Bob are on
     // separate phones with separate Room files). A single shared Room would
     // cause Alice's outbound `messages.uuid` row to collide with Bob's
-    // dedup query (`RatchetDecryptAndPersist.isMessageInDb`), making Bob's
+    // ledger of received frames, making Bob's
     // first receive of a fresh frame fall through `handleDuplicate` before
     // his ratchet has been advanced, throwing `AwaitingFirstReceive`.
     private lateinit var aliceDb: AppDatabase
@@ -344,7 +345,6 @@ class PersistenceInvariantsTest {
             outboundMessage(hex, pair.aliceContactId, now)
         }
         val decoded = (FrameCodec.decode(aliceTransmitted.single()) as FrameCodec.DecodeResult.Ok).frame
-        val dataUuidHex = decoded.uuid.joinToString("") { "%02x".format(it) }
 
         val receiver = receiver(pair)
         receiver.receive(pair.bobContactId, decoded) { plaintext, hex, _, ts ->
@@ -361,7 +361,7 @@ class PersistenceInvariantsTest {
         }
         val nsAtCap = bobDb.contactDao().getById(pair.bobContactId)!!.ns
         assertEquals(com.voicedrop.storage.OutboxMaintenance.RECEIPT_RESEND_CAP,
-            bobDb.messageDao().getByUuid(dataUuidHex)!!.receipt_resends)
+            bobDb.receivedFrameDao().find(pair.bobContactId, decoded.uuid)!!.receipt_resends)
 
         // One more drained replay — now over the cap, must be suppressed.
         val row = bobDb.pendingOutboundFrameDao().getByContact(pair.bobContactId).single()
@@ -374,7 +374,7 @@ class PersistenceInvariantsTest {
         assertEquals("no new RECEIPT enqueued past the cap", 0,
             bobDb.pendingOutboundFrameDao().countForContact(pair.bobContactId))
         assertEquals("resend count frozen at K", com.voicedrop.storage.OutboxMaintenance.RECEIPT_RESEND_CAP,
-            bobDb.messageDao().getByUuid(dataUuidHex)!!.receipt_resends)
+            bobDb.receivedFrameDao().find(pair.bobContactId, decoded.uuid)!!.receipt_resends)
     }
 
     /**
@@ -1111,7 +1111,8 @@ class PersistenceInvariantsTest {
         wireTimestampMs: Long
     ): MessageEntity =
         MessageEntity(
-            uuid = uuidHex,
+            // Production stores inbound ids with dashes; a hex id here hid finding C.
+            uuid = MessageIds.inbound(MessageIds.toFrameUuid(uuidHex)!!),
             contactId = contactId,
             direction = MessageEntity.DIRECTION_INBOUND,
             state = MessageEntity.STATE_DELIVERED,

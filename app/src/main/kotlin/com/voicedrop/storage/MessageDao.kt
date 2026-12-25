@@ -10,6 +10,10 @@ interface MessageDao {
     @Insert
     suspend fun insert(message: MessageEntity)
 
+    /** For the ratchet transactions, which cannot call suspend functions. */
+    @Insert
+    fun insertBlocking(message: MessageEntity)
+
     @Query("UPDATE messages SET state = :state WHERE uuid = :uuid")
     suspend fun updateState(uuid: String, state: Int)
 
@@ -20,16 +24,17 @@ interface MessageDao {
     suspend fun updateStateDelivered(uuid: String, state: Int, deliveredAt: Long)
 
     /**
-     * DR11 §8.7 — RECEIPT clears the sender-side `delivery_state` from PENDING to DELIVERED.
-     * Idempotent: the `delivery_state = DELIVERY_PENDING` guard prevents a late / duplicate
-     * RECEIPT from overwriting a row that already gave up (terminal GAVE_UP). Blocking
-     * variant runs inside the [ReceiptInboundHandler] transaction with deleteByUuidBlocking.
+     * The peer confirmed that it received this message. That is the last word: it also
+     * corrects a message we had given up on. The earliest delivery time is kept.
      */
     @Query(
-        "UPDATE messages SET delivery_state = ${MessageEntity.DELIVERY_DELIVERED}, deliveredAt = :deliveredAt " +
-            "WHERE uuid = :uuid AND delivery_state = ${MessageEntity.DELIVERY_PENDING}"
+        "UPDATE messages SET delivery_state = ${MessageEntity.DELIVERY_DELIVERED}, " +
+            "deliveredAt = CASE WHEN deliveredAt = 0 THEN :deliveredAt ELSE deliveredAt END " +
+            "WHERE uuid = :uuid AND contactId = :contactId " +
+            "AND direction = ${MessageEntity.DIRECTION_OUTBOUND} " +
+            "AND delivery_state != ${MessageEntity.DELIVERY_DELIVERED}"
     )
-    fun markDeliveredBlocking(uuid: String, deliveredAt: Long): Int
+    fun markDeliveredBlocking(uuid: String, contactId: String, deliveredAt: Long): Int
 
     /**
      * DR11 §8.6 — outbox give-up path for DATA marks the sender-side message as
@@ -43,37 +48,19 @@ interface MessageDao {
     fun markGaveUpBlocking(uuid: String): Int
 
     /**
-     * Played-receipt (spec `16-played-receipt.md` §2) — flips a delivered outbound
-     * row to `STATE_PLAYED` when a `KIND_PLAYED` frame arrives from the recipient.
-     * Guards:
-     *   - `direction = DIRECTION_OUTBOUND` blocks accidental writes to inbound rows.
-     *   - `contactId = :contactId` blocks cross-contact spoof (paired contact A flipping
-     *     a message addressed to paired contact B).
-     *   - `state IN (STATE_SENT, STATE_DELIVERED)` accepts the racy "PLAYED before
-     *     our own RECEIPT" path and rejects `DELETED`/`UNDELIVERABLE` terminal states
-     *     and idempotent `PLAYED → PLAYED` no-ops.
-     * Blocking variant runs inside the [PlayedInboundHandler] transaction.
+     * Played-receipt (spec `16-played-receipt.md` §2). The guards keep a peer from
+     * changing inbound rows, messages sent to someone else, or a deleted or never sent
+     * message. A played message was delivered, so its delivery is settled here too.
      */
     @Query(
-        "UPDATE messages SET state = ${MessageEntity.STATE_PLAYED} " +
+        "UPDATE messages SET state = ${MessageEntity.STATE_PLAYED}, " +
+            "delivery_state = ${MessageEntity.DELIVERY_DELIVERED}, " +
+            "deliveredAt = CASE WHEN deliveredAt = 0 THEN :playedAt ELSE deliveredAt END " +
             "WHERE uuid = :uuid AND contactId = :contactId " +
             "AND direction = ${MessageEntity.DIRECTION_OUTBOUND} " +
             "AND state IN (${MessageEntity.STATE_SENT}, ${MessageEntity.STATE_DELIVERED})"
     )
-    fun markPlayedBlocking(uuid: String, contactId: String): Int
-
-    /**
-     * Backfill `deliveredAt` for the `SENT → PLAYED` race case (PLAYED arrived
-     * before our own wire-RECEIPT for the corresponding VOICE). Only writes if
-     * `deliveredAt = 0` so a legitimate prior RECEIPT timestamp is preserved.
-     * Blocking variant runs inside the same [PlayedInboundHandler] transaction.
-     */
-    @Query(
-        "UPDATE messages SET deliveredAt = :deliveredAt " +
-            "WHERE uuid = :uuid AND direction = ${MessageEntity.DIRECTION_OUTBOUND} " +
-            "AND deliveredAt = 0"
-    )
-    fun backfillDeliveredAtBlocking(uuid: String, deliveredAt: Long): Int
+    fun markPlayedBlocking(uuid: String, contactId: String, playedAt: Long): Int
 
     @Query("UPDATE messages SET transcription = :transcription WHERE uuid = :uuid")
     suspend fun updateTranscription(uuid: String, transcription: String)
@@ -112,17 +99,4 @@ interface MessageDao {
      */
     @Query("UPDATE messages SET waveformPeaks = :peaks WHERE uuid = :uuid AND waveformPeaks IS NULL")
     suspend fun updateWaveformPeaks(uuid: String, peaks: ByteArray): Int
-
-    /**
-     * Finding #2 resend cap — read the per-message re-emit count (blocking, in-txn).
-     * Returns null only when no `messages` row with [uuid] exists; the column itself
-     * is NOT NULL DEFAULT 0. Callers on the dedup path treat the message as having
-     * zero re-emits when absent (`?: 0`).
-     */
-    @Query("SELECT receipt_resends FROM messages WHERE uuid = :uuid")
-    fun getReceiptResendsBlocking(uuid: String): Int?
-
-    /** Finding #2 resend cap — increment the per-message re-emit count; returns rows updated. */
-    @Query("UPDATE messages SET receipt_resends = receipt_resends + 1 WHERE uuid = :uuid")
-    fun incrementReceiptResendsBlocking(uuid: String): Int
 }

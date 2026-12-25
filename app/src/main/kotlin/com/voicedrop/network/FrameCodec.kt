@@ -163,6 +163,13 @@ object FrameCodec {
         return wire
     }
 
+    /** Kind byte of an undecoded frame, or null when it is too short. Not validated. */
+    fun peekKind(bytes: ByteArray): Byte? = bytes.getOrNull(FRAME_LEN_BYTES)
+
+    /** Sender's timestamp of an undecoded frame; 0 when it is too short. Not validated. */
+    fun peekTimestampMs(bytes: ByteArray): Long =
+        if (bytes.size < AAD_LEN) 0L else ByteBuffer.wrap(bytes, AAD_LEN - TIMESTAMP_BYTES, TIMESTAMP_BYTES).long
+
     /**
      * Parse a delivered frame buffer. Validates structure only; AEAD-verification
      * is the caller's job because the key depends on ratchet state ([dr6]+).

@@ -12,7 +12,7 @@ import androidx.core.app.NotificationManagerCompat
 import com.voicedrop.R
 import com.voicedrop.storage.ContactEntity
 
-class NotificationHelper(private val context: Context) {
+class NotificationHelper(private val context: Context) : IncomingNotifier {
 
     private val notificationManager = NotificationManagerCompat.from(context)
 
@@ -184,7 +184,7 @@ class NotificationHelper(private val context: Context) {
         } catch (_: SecurityException) {}
     }
 
-    fun notifyIncoming(contact: ContactEntity, uuid: String, durationMs: Int) {
+    override fun notifyIncoming(contact: ContactEntity, uuid: String, durationMs: Int) {
         // When the app is in the foreground the contact-list row updates (unread badge)
         // and the chat bubble appears in-place — no need to also pop a heads-up.
         if (ForegroundTracker.isAppInForeground) return
@@ -194,7 +194,7 @@ class NotificationHelper(private val context: Context) {
         } catch (_: SecurityException) {}
     }
 
-    fun cancelNotification(notifId: Int) {
+    override fun cancelNotification(notifId: Int) {
         notificationManager.cancel(notifId)
     }
 

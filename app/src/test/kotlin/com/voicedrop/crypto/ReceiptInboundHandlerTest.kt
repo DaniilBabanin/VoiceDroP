@@ -61,7 +61,7 @@ class ReceiptInboundHandlerTest {
         val events = mutableListOf<String>()
         val handler = ReceiptInboundHandler(db, clock = { 2000L }, eventLog = { events += it })
 
-        val outcome = handler.onReceiptDecrypted(contactId, uuid)
+        val outcome = handler.applyInsideTxn(contactId, uuid)
 
         assertSame(ReceiptInboundHandler.Outcome.Delivered, outcome)
         assertNull("outbox row deleted", db.pendingOutboundFrameDao().getByUuid(uuid))
@@ -85,8 +85,8 @@ class ReceiptInboundHandlerTest {
         val events = mutableListOf<String>()
         val handler = ReceiptInboundHandler(db, clock = { 2000L }, eventLog = { events += it })
 
-        val first = handler.onReceiptDecrypted(contactId, uuid)
-        val second = handler.onReceiptDecrypted(contactId, uuid)
+        val first = handler.applyInsideTxn(contactId, uuid)
+        val second = handler.applyInsideTxn(contactId, uuid)
 
         assertSame(ReceiptInboundHandler.Outcome.Delivered, first)
         assertSame(ReceiptInboundHandler.Outcome.NoChange, second)
@@ -106,17 +106,15 @@ class ReceiptInboundHandlerTest {
         val events = mutableListOf<String>()
         val handler = ReceiptInboundHandler(db, clock = { 4000L }, eventLog = { events += it })
 
-        val outcome = handler.onReceiptDecrypted(contactId, phantomUuid)
+        val outcome = handler.applyInsideTxn(contactId, phantomUuid)
 
         assertSame(ReceiptInboundHandler.Outcome.NoChange, outcome)
         assertTrue("no event emitted", events.isEmpty())
     }
 
     @Test
-    fun receipt_gaveUpMessage_isNotResurrected() = runBlocking {
-        // A late RECEIPT arriving after the outbox already gave up must NOT pull
-        // the message back to DELIVERED — the `delivery_state = PENDING` guard
-        // in markDeliveredBlocking protects this terminal transition.
+    fun receipt_afterGivingUp_marksDelivered() = runBlocking {
+        // The peer has the message, so "not delivered" was wrong. A late receipt corrects it.
         val contactId = "d".repeat(64)
         val uuid = ByteArray(16) { (it + 4).toByte() }
         val uuidHex = uuid.toHexLower()
@@ -129,11 +127,11 @@ class ReceiptInboundHandlerTest {
         val events = mutableListOf<String>()
         val handler = ReceiptInboundHandler(db, clock = { 5000L }, eventLog = { events += it })
 
-        val outcome = handler.onReceiptDecrypted(contactId, uuid)
+        val outcome = handler.applyInsideTxn(contactId, uuid)
 
-        assertSame(ReceiptInboundHandler.Outcome.NoChange, outcome)
+        assertSame(ReceiptInboundHandler.Outcome.Delivered, outcome)
         assertEquals(
-            MessageEntity.DELIVERY_GAVE_UP,
+            MessageEntity.DELIVERY_DELIVERED,
             db.messageDao().getByUuid(uuidHex)!!.delivery_state
         )
     }

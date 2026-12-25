@@ -9,6 +9,7 @@ import androidx.work.WorkerParameters
 import com.voicedrop.notification.NotificationHelper
 import com.voicedrop.storage.AppDatabase
 import com.voicedrop.storage.MessageRepository
+import com.voicedrop.storage.ReceivedFrameEntity
 import java.io.File
 import java.util.concurrent.TimeUnit
 
@@ -23,6 +24,7 @@ class AutoDeleteWorker(context: Context, params: WorkerParameters) :
         processAutoDeletes(repository, notificationHelper)
         sweepShareCache()
         sweepOrphanOpusBlobs(repository)
+        db.receivedFrameDao().deleteOlderThan(System.currentTimeMillis() - ReceivedFrameEntity.RETENTION_MS)
 
         return Result.success()
     }

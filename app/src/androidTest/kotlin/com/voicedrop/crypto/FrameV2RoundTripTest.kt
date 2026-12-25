@@ -97,8 +97,9 @@ class FrameV2RoundTripTest {
         // ---- Alice → Bob: DATA ----
         val aliceTransmitted = mutableListOf<ByteArray>()
         val aliceSender = RatchetEncryptAndSend(
-            aliceDb, keyManager, pair.aliceFingerprint
-        ) { _, bytes -> aliceTransmitted += bytes }
+            aliceDb, keyManager, pair.aliceFingerprint,
+            transmit = { _, bytes -> aliceTransmitted += bytes }
+        )
 
         val payload = "voice-drop-2026".toByteArray()
         val sent = aliceSender.encryptAndSend(pair.aliceContactId, payload) { hex, _, now ->
@@ -155,11 +156,6 @@ class FrameV2RoundTripTest {
             "RECEIPT payload references Alice's original frame UUID",
             sent.frameUuid, ackedUuid
         )
-
-        // ---- Outbox closure ----
-        val handler = ReceiptInboundHandler(aliceDb)
-        val outcome = handler.onReceiptDecrypted(pair.aliceContactId, ackedUuid)
-        assertEquals(ReceiptInboundHandler.Outcome.Delivered, outcome)
 
         // ---- Final assertions ----
         val aliceFinal = aliceDb.contactDao().getById(pair.aliceContactId)!!

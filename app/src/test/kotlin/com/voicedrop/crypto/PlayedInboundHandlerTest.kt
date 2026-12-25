@@ -54,7 +54,7 @@ class PlayedInboundHandlerTest {
         val events = mutableListOf<String>()
         val handler = PlayedInboundHandler(db, clock = { 2000L }, eventLog = { events += it })
 
-        val outcome = handler.onPlayedDecrypted(contactId, uuid)
+        val outcome = handler.applyInsideTxn(contactId, uuid)
 
         assertSame(PlayedInboundHandler.Outcome.Played, outcome)
         val row = db.messageDao().getByUuid(hex32)!!
@@ -72,7 +72,7 @@ class PlayedInboundHandlerTest {
         seedOutboundMessage(uuid = hex32, contactId = contactId, state = MessageEntity.STATE_SENT, deliveredAt = 0L)
 
         val handler = PlayedInboundHandler(db, clock = { 3000L })
-        val outcome = handler.onPlayedDecrypted(contactId, uuid)
+        val outcome = handler.applyInsideTxn(contactId, uuid)
 
         assertSame(PlayedInboundHandler.Outcome.Played, outcome)
         val row = db.messageDao().getByUuid(hex32)!!
@@ -88,7 +88,7 @@ class PlayedInboundHandlerTest {
         seedOutboundMessage(uuid = hex32, contactId = contactId, state = MessageEntity.STATE_PLAYED, deliveredAt = 1500L)
 
         val handler = PlayedInboundHandler(db, clock = { 4000L })
-        val outcome = handler.onPlayedDecrypted(contactId, uuid)
+        val outcome = handler.applyInsideTxn(contactId, uuid)
 
         assertSame(PlayedInboundHandler.Outcome.NoChange, outcome)
         assertEquals(MessageEntity.STATE_PLAYED, db.messageDao().getByUuid(hex32)!!.state)
@@ -102,7 +102,7 @@ class PlayedInboundHandlerTest {
         seedOutboundMessage(uuid = hex32, contactId = contactId, state = MessageEntity.STATE_DELETED, deliveredAt = 1500L)
 
         val handler = PlayedInboundHandler(db, clock = { 5000L })
-        val outcome = handler.onPlayedDecrypted(contactId, uuid)
+        val outcome = handler.applyInsideTxn(contactId, uuid)
 
         assertSame(PlayedInboundHandler.Outcome.NoChange, outcome)
         assertEquals(MessageEntity.STATE_DELETED, db.messageDao().getByUuid(hex32)!!.state)
@@ -116,7 +116,7 @@ class PlayedInboundHandlerTest {
         seedOutboundMessage(uuid = hex32, contactId = contactId, state = MessageEntity.STATE_UNDELIVERABLE, deliveredAt = 0L)
 
         val handler = PlayedInboundHandler(db, clock = { 6000L })
-        val outcome = handler.onPlayedDecrypted(contactId, uuid)
+        val outcome = handler.applyInsideTxn(contactId, uuid)
 
         assertSame(PlayedInboundHandler.Outcome.NoChange, outcome)
         assertEquals(MessageEntity.STATE_UNDELIVERABLE, db.messageDao().getByUuid(hex32)!!.state)
@@ -130,7 +130,7 @@ class PlayedInboundHandlerTest {
         seedOutboundMessage(uuid = hex32, contactId = contactId, state = MessageEntity.STATE_OUTBOX, deliveredAt = 0L)
 
         val handler = PlayedInboundHandler(db, clock = { 7000L })
-        val outcome = handler.onPlayedDecrypted(contactId, uuid)
+        val outcome = handler.applyInsideTxn(contactId, uuid)
 
         assertSame(PlayedInboundHandler.Outcome.NoChange, outcome)
         assertEquals(MessageEntity.STATE_OUTBOX, db.messageDao().getByUuid(hex32)!!.state)
@@ -145,7 +145,7 @@ class PlayedInboundHandlerTest {
         seedOutboundMessage(uuid = hex32, contactId = rightContact, state = MessageEntity.STATE_DELIVERED, deliveredAt = 1500L)
 
         val handler = PlayedInboundHandler(db, clock = { 8000L })
-        val outcome = handler.onPlayedDecrypted(wrongContact, uuid)
+        val outcome = handler.applyInsideTxn(wrongContact, uuid)
 
         assertSame(PlayedInboundHandler.Outcome.NoChange, outcome)
         assertEquals("state untouched", MessageEntity.STATE_DELIVERED, db.messageDao().getByUuid(hex32)!!.state)
@@ -172,7 +172,7 @@ class PlayedInboundHandlerTest {
         ))
 
         val handler = PlayedInboundHandler(db, clock = { 9000L })
-        val outcome = handler.onPlayedDecrypted(contactId, uuid)
+        val outcome = handler.applyInsideTxn(contactId, uuid)
 
         assertSame(PlayedInboundHandler.Outcome.NoChange, outcome)
         // No outbound row exists with `hex32` either — handler matches zero rows.
@@ -189,8 +189,8 @@ class PlayedInboundHandlerTest {
         val events = mutableListOf<String>()
         val handler = PlayedInboundHandler(db, clock = { 10_000L }, eventLog = { events += it })
 
-        val first = handler.onPlayedDecrypted(contactId, uuid)
-        val second = handler.onPlayedDecrypted(contactId, uuid)
+        val first = handler.applyInsideTxn(contactId, uuid)
+        val second = handler.applyInsideTxn(contactId, uuid)
 
         assertSame(PlayedInboundHandler.Outcome.Played, first)
         assertSame(PlayedInboundHandler.Outcome.NoChange, second)

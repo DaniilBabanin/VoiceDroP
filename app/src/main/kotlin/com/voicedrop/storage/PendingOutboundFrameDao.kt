@@ -32,13 +32,15 @@ interface PendingOutboundFrameDao {
     @Query("DELETE FROM pending_outbound_frames WHERE uuid = :uuid")
     suspend fun deleteByUuid(uuid: ByteArray)
 
-    /**
-     * Blocking variant used from inside `runInTransaction(Callable {...})`:
-     *   - [dr11] RECEIPT inbound handler ([com.voicedrop.crypto.ReceiptInboundHandler]),
-     *     where deleteByUuid + markDeliveredBlocking on `messages` must commit atomically.
-     */
     @Query("DELETE FROM pending_outbound_frames WHERE uuid = :uuid")
     fun deleteByUuidBlocking(uuid: ByteArray): Int
+
+    /** The peer [contactId] confirmed a DATA frame. Its word counts for nothing else. */
+    @Query(
+        "DELETE FROM pending_outbound_frames WHERE uuid = :uuid AND contact_id = :contactId " +
+            "AND frame_kind = ${PendingOutboundFrameEntity.FRAME_KIND_DATA}"
+    )
+    fun deleteDataRowBlocking(contactId: String, uuid: ByteArray): Int
 
     @Query("UPDATE pending_outbound_frames SET attempts = attempts + 1 WHERE uuid = :uuid")
     fun incrementAttemptsBlocking(uuid: ByteArray): Int
