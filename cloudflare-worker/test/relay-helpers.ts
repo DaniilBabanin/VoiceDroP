@@ -1,5 +1,5 @@
 import { env, runInDurableObject } from 'cloudflare:test';
-import worker from '../src/index';
+import worker, { SignalingRoom } from '../src/index';
 import { getAuthSecret, mintToken, fromHex } from '../src/auth';
 
 type TestEnv = { SIGNALING_ROOM: DurableObjectNamespace };
@@ -31,11 +31,18 @@ export class TestRoom {
   }
 
   async pull(query = ''): Promise<{ frames: string[]; ids: string[]; next?: string }> {
-    const res = await worker.fetch(new Request(`https://x/pull/${this.roomKey}/${this.recipientFp}${query}`, {
-      headers: { Authorization: `Bearer ${await this.token(this.recipientFp)}` },
-    }), testEnv);
+    const res = await this.pullRaw(query);
     if (res.status !== 200) throw new Error(`pull ${res.status}`);
     return res.json();
+  }
+
+  /** Like pull(), but returns the raw Response instead of throwing on a non-200
+   *  status — for tests asserting on the error response itself (e.g. a 400). */
+  pullRaw(query = ''): Promise<Response> {
+    return this.token(this.recipientFp).then((token) =>
+      worker.fetch(new Request(`https://x/pull/${this.roomKey}/${this.recipientFp}${query}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      }), testEnv));
   }
 
   async ack(ids: string[]): Promise<Response> {
@@ -43,6 +50,27 @@ export class TestRoom {
       method: 'POST', body: JSON.stringify({ ids }),
       headers: { Authorization: `Bearer ${await this.token(this.recipientFp)}` },
     }), testEnv);
+  }
+
+  /** Runs the DO's alarm() directly, a fixed number of times — enough to finish any
+   *  sweep a test built, since the chunk size tests use (PAGE_BYTE_BUDGET) bounds how
+   *  many chunks a pass can ever need. Always runs the full count, rather than
+   *  stopping once storage.getAlarm() reads null: a chunk that re-arms for right now
+   *  (alarm()'s "continue right away") races workerd's own background alarm clock,
+   *  which can run, and then re-arm, the next chunk itself between this loop's calls —
+   *  so an alarm reading null here does not reliably mean the pass actually finished.
+   *  A call on an already-clear mailbox is a harmless no-op, so over-running is safe. */
+  async runSweep(times = 6): Promise<void> {
+    for (let i = 0; i < times; i++) {
+      await runInDurableObject(this.stub(), (instance) => (instance as SignalingRoom).alarm());
+    }
+  }
+
+  /** Runs exactly one alarm() invocation, with no retry/continuation loop — for tests
+   *  that need to inspect or set up state between one chunk and the next without
+   *  racing workerd's own background alarm clock (see runSweep's doc comment). */
+  runOneAlarmChunk(): Promise<void> {
+    return runInDurableObject(this.stub(), (instance) => (instance as SignalingRoom).alarm());
   }
 
   /** Authenticated WebSocket for the recipient; resolves once it owns the primary role. */

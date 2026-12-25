@@ -8,8 +8,32 @@ export interface Env {
   SIGNALING_ROOM: DurableObjectNamespace;
 }
 
-// Largest frame the app will ever send (PeerConnection.MAX_FRAME_SIZE).
-const MAX_RELAY_BODY = 10 * 1024 * 1024;
+// Largest frame the app will ever send. Cloudflare's current Durable Objects limits page
+// (read 2026-12-25) states "key and value combined cannot exceed 8 MB" for SQLite-backed
+// storage (wrangler.toml sets new_sqlite_classes, so that page applies to this Worker).
+// That is NOT what this Worker's storage actually does, measured 2026-12-25 against the
+// pinned workerd 1.20260611.1 (the same engine `wrangler dev`/deploy uses): storing a
+// `relay:{fp}:{id}` key with a `{d,t}` value throws "string or blob too big: SQLITE_TOOBIG"
+// above roughly 2.2 MB combined — confirmed three ways (a bare string value, a {d,t}
+// object value, and a value written through storage.sql.exec on a plain table), so it is
+// not specific to the key-value compatibility shim. A cached/preview copy of Cloudflare's
+// own limits page agrees, giving "2 MB" rather than "8 MB" for the same row. Verified
+// (measured) overrides the live page's higher claim here: 1_500_000 bytes of body becomes
+// exactly 2_000_000 bytes of base64 (clean, since 1_500_000 % 3 == 0), leaving the key
+// (<=135 B) and the {d,t} JSON wrapper (<=26 B) comfortably under the ~2.2 MB a value has
+// actually been seen to fail above. RatchetEncryptAndSend.MAX_FRAME_BYTES in the app is
+// still 5_767_168 (the value this Worker was briefed to use before this was measured) —
+// the two now disagree and the app side needs the same correction; see the handoff report.
+const MAX_RELAY_BODY = 1_500_000;
+
+// Bounds one /pull page, and one alarm-sweep chunk (see SignalingRoom.alarm), by the
+// stored base64 bytes they touch rather than by entry count: a page must hold the largest
+// single frame (2_000_000 B above) without a second page, with room left for a couple of
+// small control frames, while staying far under the phone's memory and the Durable
+// Object's ~128 MB — a mailbox can hold up to MAX_PENDING_PER_RECIPIENT entries at that
+// size each. 2 MiB rounds that up to a clean number; reasoned, not separately measured,
+// 2026-12-25.
+const PAGE_BYTE_BUDGET = 2 * 1024 * 1024;
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -57,14 +81,18 @@ export default {
       });
     }
 
-    // Relay pull (non-destructive): GET /pull/{roomKey}/{recipientFp}
+    // Relay pull (non-destructive): GET /pull/{roomKey}/{recipientFp}[?cursor=<id>]
     const pullMatch = url.pathname.match(/^\/pull\/([a-f0-9]{128})\/([a-f0-9]{64})$/);
     if (pullMatch && request.method === 'GET') {
       const [, pullRoomKey, recipientFp] = pullMatch;
       const pullRoomId = env.SIGNALING_ROOM.idFromName(pullRoomKey);
       const pullRoom = env.SIGNALING_ROOM.get(pullRoomId);
+      // Forward only `cursor`, not the whole query string, to the internal request —
+      // the DO validates its format (see RELAY_ID_RE) the same way /ack validates ids.
+      const cursor = url.searchParams.get('cursor');
+      const cursorQuery = cursor !== null ? `?cursor=${encodeURIComponent(cursor)}` : '';
       const doResp = await pullRoom.fetch(
-        new Request(`https://internal/pull/${recipientFp}`, {
+        new Request(`https://internal/pull/${recipientFp}${cursorQuery}`, {
           method: 'GET',
           headers: { Authorization: request.headers.get('Authorization') ?? '' },
         })
@@ -132,6 +160,20 @@ const RELAY_SWEEP_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const MAX_PENDING_PER_RECIPIENT = 200;
 const MAX_SOCKETS_PER_ROOM = 32;
 
+// A relay id: 64-hex SHA-256 for a new upload, or a shorter/hyphenated UUID for one
+// stored by an older version (see RelayEntry above). Shared by /ack's ids and /pull's
+// `cursor`, which is always an id that was actually returned by a previous /pull.
+const RELAY_ID_RE = /^[0-9a-f-]{1,64}$/;
+
+// Resumable alarm sweep: when a chunk stops short of the end of the room's mailbox
+// (bounded the same way as a /pull page, by PAGE_BYTE_BUDGET), this carries where to
+// resume. Cleared once a pass reaches the end. Whether to re-arm the periodic sweep at
+// that point is read fresh from storage (see alarm()) rather than tallied across
+// chunks: a frame that arrives mid-pass, sorting before the chunk already scanned past,
+// would otherwise never be counted by this pass and could end up with no alarm left to
+// ever expire it.
+const SWEEP_CURSOR_KEY = 'relay_sweep_cursor';
+
 export class SignalingRoom implements DurableObject {
   constructor(private state: DurableObjectState, _env: Env) {}
 
@@ -152,20 +194,31 @@ export class SignalingRoom implements DurableObject {
       if (body.byteLength > MAX_RELAY_BODY) {
         return new Response('Payload Too Large', { status: 413 });
       }
-      // Hash before reading storage: only storage awaits may sit between list()
-      // and put(), or parallel uploads interleave there and pass the cap together.
+      // Hash before reading storage: only storage awaits may sit between the dedup
+      // check below and the put(), or parallel uploads interleave there and pass the
+      // cap together.
       const id = toHex(new Uint8Array(await crypto.subtle.digest('SHA-256', body)));
       const storageKey = `relay:${recipientFp}:${id}`;
-      const pending = await this.state.storage.list({ prefix: `relay:${recipientFp}:` });
       // A sender that lost our response retries with identical bytes. That must
-      // succeed even at the cap, and must not restart the stored copy's TTL.
-      const alreadyStored = pending.has(storageKey);
-      if (!alreadyStored) {
-        if (pending.size >= MAX_PENDING_PER_RECIPIENT) {
+      // succeed even at the cap, and must not restart the stored copy's TTL. A single
+      // get() (not list()) so a retry, like the common case below, never loads every
+      // other stored frame's content just to check this one key.
+      const alreadyStored = (await this.state.storage.get(storageKey)) !== undefined;
+      let count: number;
+      if (alreadyStored) {
+        count = await this.pendingCount(recipientFp);
+      } else {
+        const before = await this.pendingCount(recipientFp);
+        if (before >= MAX_PENDING_PER_RECIPIENT) {
           return new Response('Too Many Pending Frames', { status: 429 });
         }
         const entry: RelayEntry = { d: toBase64(new Uint8Array(body)), t: Date.now() };
-        await this.state.storage.put(storageKey, entry);
+        count = before + 1;
+        // One put() with both keys: Cloudflare's storage API documents each method as
+        // implicitly atomic "even when accessing multiple key-value pairs," so the
+        // frame and its count either both land or neither does — unlike two separate
+        // put() calls with an awaited gap between them, which a crash could split.
+        await this.state.storage.put({ [storageKey]: entry, [this.countKey(recipientFp)]: count });
         // Expire undelivered frames instead of storing them (billed) forever.
         if ((await this.state.storage.getAlarm()) === null) {
           await this.state.storage.setAlarm(Date.now() + RELAY_SWEEP_INTERVAL_MS);
@@ -175,7 +228,7 @@ export class SignalingRoom implements DurableObject {
       const recipient = this.primaryFor(recipientFp);
       if (recipient) {
         try {
-          recipient.send(JSON.stringify({ type: 'outbox_ping', count: pending.size + (alreadyStored ? 0 : 1) }));
+          recipient.send(JSON.stringify({ type: 'outbox_ping', count }));
         } catch (e) {
           console.log(`relay outbox_ping error: ${e}`);
         }
@@ -183,32 +236,47 @@ export class SignalingRoom implements DurableObject {
       return new Response('OK', { status: 200 });
     }
 
-    // Relay pull: return (NOT delete) all pending frames for this recipient.
-    // `ids` parallels `frames`; the client acks the ids it has persisted and
-    // only then are they deleted. Unacked frames re-deliver on the next pull;
-    // the ratchet's duplicate handling makes re-delivery a no-op.
+    // Relay pull: return (NOT delete) one page of pending frames for this recipient,
+    // bounded by PAGE_BYTE_BUDGET bytes of base64 — never zero frames while any are
+    // pending, but a mailbox bigger than one page needs more than one pull.
+    // `?cursor=<id>` resumes after that id. `ids` parallels `frames`; the client acks
+    // the ids it has persisted and only then are they deleted. Unacked frames
+    // re-deliver on a later pull; the ratchet's duplicate handling makes re-delivery a
+    // no-op. An app that ignores `next` just sees its one page as the whole mailbox —
+    // it is pinged again after any /ack that leaves frames behind, so it comes back.
     const pullMatch = url.pathname.match(/^\/pull\/([a-f0-9]{64})$/);
     if (pullMatch && request.method === 'GET') {
       const recipientFp = pullMatch[1];
       if (!(await this.bearerTokenValid(request, recipientFp))) {
         return new Response('Unauthorized', { status: 401 });
       }
+      const cursor = url.searchParams.get('cursor');
+      if (cursor !== null && !RELAY_ID_RE.test(cursor)) {
+        return new Response('Bad Request', { status: 400 });
+      }
       try {
-        const pending = await this.state.storage.list({ prefix: `relay:${recipientFp}:` });
-        const frames: string[] = [];
-        const ids: string[] = [];
-        for (const [key, data] of pending) {
-          frames.push(relayData(data));
-          ids.push(key.slice(`relay:${recipientFp}:`.length));
-        }
-        return new Response(JSON.stringify({ frames, ids }), { status: 200 });
+        const prefix = `relay:${recipientFp}:`;
+        const page = await pageByByteBudget(this.state.storage, {
+          prefix,
+          afterKey: cursor ? prefix + cursor : undefined,
+          byteBudget: PAGE_BYTE_BUDGET,
+        });
+        const frames = page.entries.map(([, data]) => relayData(data));
+        const ids = page.entries.map(([key]) => key.slice(prefix.length));
+        const next = page.next?.slice(prefix.length);
+        return new Response(JSON.stringify({ frames, ids, ...(next ? { next } : {}) }), { status: 200 });
       } catch (e) {
         console.log(`pull error: ${e}`);
         return new Response('Error', { status: 500 });
       }
     }
 
-    // Relay ack: delete the named frames once the client confirms persistence.
+    // Relay ack: delete the named frames once the client confirms persistence. An app
+    // that ignores the pull response's `next` cursor never comes back for a second
+    // page on its own, so if anything is still pending after this ack, ping again. An
+    // app that keeps a frame on purpose already retries it on its own timer and only
+    // acks what it has actually processed, so this never produces a second ack for the
+    // same frames — and therefore never a second ping either.
     const ackMatch = url.pathname.match(/^\/ack\/([a-f0-9]{64})$/);
     if (ackMatch && request.method === 'POST') {
       const recipientFp = ackMatch[1];
@@ -224,9 +292,29 @@ export class SignalingRoom implements DurableObject {
       if (!Array.isArray(ids)) {
         return new Response('Bad Request', { status: 400 });
       }
-      for (const id of ids) {
-        if (typeof id !== 'string' || !/^[0-9a-f-]{1,64}$/.test(id)) continue;
-        await this.state.storage.delete(`relay:${recipientFp}:${id}`);
+      const keys = ids
+        .filter((id): id is string => typeof id === 'string' && RELAY_ID_RE.test(id))
+        .map((id) => `relay:${recipientFp}:${id}`);
+      // Seed/cache the count before deleting anything below, so it is not re-derived
+      // (by pendingCount's own fallback) from storage that has already lost the
+      // entries this is about to remove.
+      await this.pendingCount(recipientFp);
+      // The delete and the count adjustment are one transaction: a crash between two
+      // separately awaited writes could leave the count permanently wrong (see
+      // pendingCount/adjustPendingCount) even though neither write alone can fail.
+      const remaining = await this.state.storage.transaction(async () => {
+        const deleted = keys.length > 0 ? await this.state.storage.delete(keys) : 0;
+        return deleted > 0 ? this.adjustPendingCount(recipientFp, -deleted) : null;
+      });
+      if (remaining !== null && remaining > 0) {
+        const recipient = this.primaryFor(recipientFp);
+        if (recipient) {
+          try {
+            recipient.send(JSON.stringify({ type: 'outbox_ping', count: remaining }));
+          } catch (e) {
+            console.log(`ack outbox_ping error: ${e}`);
+          }
+        }
       }
       return new Response('OK', { status: 200 });
     }
@@ -249,26 +337,67 @@ export class SignalingRoom implements DurableObject {
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  // Expire relay frames older than RELAY_TTL_MS; re-arm while any remain.
+  // Expire relay frames older than RELAY_TTL_MS; re-arm while any remain. Bounded the
+  // same way as a /pull page (PAGE_BYTE_BUDGET of base64 content per chunk) instead of
+  // listing the room's whole mailbox at once: a room holds up to two recipients' worth
+  // of MAX_PENDING_PER_RECIPIENT frames, each up to MAX_RELAY_BODY, which would
+  // otherwise pull far more than the Durable Object's ~128 MB into memory in one go.
+  // A chunk that stops short of the end re-arms itself to continue right away.
+  //
+  // Whether anything remains is decided from storage fresh at the end of each pass
+  // (one cheap list() capped at one entry), not from a tally carried across this
+  // pass's own chunks: a frame can arrive, via /relay, between two chunks, hashing to
+  // an id that sorts before the cursor this pass has already advanced past. That
+  // frame is invisible to the rest of this pass, so a tally built only from what this
+  // pass actually saw would call the mailbox empty and never re-arm, leaving that
+  // frame with no alarm ever left to expire it.
   async alarm(): Promise<void> {
     const now = Date.now();
-    const all = await this.state.storage.list({ prefix: 'relay:' });
-    let remaining = 0;
-    for (const [key, value] of all) {
+    const cursor = await this.state.storage.get<string>(SWEEP_CURSOR_KEY);
+
+    const chunk = await pageByByteBudget(this.state.storage, {
+      prefix: 'relay:',
+      afterKey: cursor,
+      byteBudget: PAGE_BYTE_BUDGET,
+    });
+
+    const seededFps = new Set<string>();
+    for (const [key, value] of chunk.entries) {
       const entry = value as Partial<RelayEntry> | string;
       if (typeof entry === 'string') {
         // Legacy pre-TTL format (bare base64 string): stamp it now so it
         // expires one TTL from this sweep instead of living forever.
         await this.state.storage.put(key, { d: entry, t: now } as RelayEntry);
-        remaining++;
       } else if ((entry.t ?? 0) + RELAY_TTL_MS <= now) {
-        await this.state.storage.delete(key);
-      } else {
-        remaining++;
+        const recipientFp = recipientFpFromRelayKey(key);
+        if (recipientFp) {
+          // Seed/cache this fp's count (if not already touched in this chunk) before
+          // deleting, for the same reason /ack does: pendingCount's fallback must see
+          // this entry still present, not already gone. The delete and the count
+          // adjustment are one transaction, for the same crash-safety reason as /ack.
+          if (!seededFps.has(recipientFp)) {
+            await this.pendingCount(recipientFp);
+            seededFps.add(recipientFp);
+          }
+          await this.state.storage.transaction(async () => {
+            await this.state.storage.delete(key);
+            await this.adjustPendingCount(recipientFp, -1);
+          });
+        } else {
+          await this.state.storage.delete(key);
+        }
       }
     }
-    if (remaining > 0) {
-      await this.state.storage.setAlarm(now + RELAY_SWEEP_INTERVAL_MS);
+
+    if (chunk.next) {
+      await this.state.storage.put(SWEEP_CURSOR_KEY, chunk.next);
+      await this.state.storage.setAlarm(now); // continue this pass right away
+    } else {
+      await this.state.storage.delete(SWEEP_CURSOR_KEY);
+      const anyLeft = (await this.state.storage.list({ prefix: 'relay:', limit: 1 })).size > 0;
+      if (anyLeft) {
+        await this.state.storage.setAlarm(now + RELAY_SWEEP_INTERVAL_MS);
+      }
     }
   }
 
@@ -314,9 +443,9 @@ export class SignalingRoom implements DurableObject {
 
       // Notify this peer of any queued relay frames
       try {
-        const pending = await this.state.storage.list({ prefix: `relay:${fingerprint}:` });
-        if (pending.size > 0) {
-          ws.send(JSON.stringify({ type: 'outbox_ping', count: pending.size }));
+        const count = await this.pendingCount(fingerprint);
+        if (count > 0) {
+          ws.send(JSON.stringify({ type: 'outbox_ping', count }));
         }
       } catch (e) {
         console.log(`hello outbox_ping error: ${e}`);
@@ -380,6 +509,44 @@ export class SignalingRoom implements DurableObject {
     return verifyToken(secret, token, fpHex, Date.now());
   }
 
+  private countKey(recipientFp: string): string {
+    return `relay_count:${recipientFp}`;
+  }
+
+  // Counts pending frames for `recipientFp` without loading their (possibly multi-MB)
+  // values — list() always loads values too, and the storage API has no keys-only or
+  // count-only mode (Cloudflare docs, read 2026-12-25). Backed by a small counter kept
+  // next to the frames. The first touch after this counter was introduced falls back
+  // to counting one key at a time (like pageByByteBudget reads a page), so frames
+  // already pending from before this version deployed are still counted without ever
+  // holding more than one of their values in memory at once; the result is cached so
+  // every later call is cheap.
+  private async pendingCount(recipientFp: string): Promise<number> {
+    const key = this.countKey(recipientFp);
+    const cached = await this.state.storage.get<number>(key);
+    if (cached !== undefined) return cached;
+    const prefix = `relay:${recipientFp}:`;
+    let count = 0;
+    let after: string | undefined;
+    for (;;) {
+      const batch = await this.state.storage.list<unknown>({ prefix, startAfter: after, limit: 1 });
+      const [item] = batch;
+      if (!item) break;
+      count++;
+      after = item[0];
+    }
+    await this.state.storage.put(key, count);
+    return count;
+  }
+
+  /** Callers that are about to delete entries must call [pendingCount] first, so its
+   *  fallback (if any) sees them still present instead of already gone. */
+  private async adjustPendingCount(recipientFp: string, delta: number): Promise<number> {
+    const next = Math.max(0, (await this.pendingCount(recipientFp)) + delta);
+    await this.state.storage.put(this.countKey(recipientFp), next);
+    return next;
+  }
+
   private handleClose(ws: WebSocket): void {
     const a = this.attach(ws);
     if (!a || !a.fingerprint) return;
@@ -436,4 +603,39 @@ function toBase64(bytes: Uint8Array): string {
 function relayData(value: unknown): string {
   if (typeof value === 'string') return value;
   return (value as RelayEntry).d;
+}
+
+/**
+ * Scans entries under `prefix` in key order, starting after `afterKey`, taking entries
+ * until the next one would push the running base64 size past `byteBudget` — but always
+ * takes at least one, so a single oversized value is never stuck. Reads one entry at a
+ * time (bounded above by MAX_PENDING_PER_RECIPIENT per recipient, so at most a few
+ * hundred calls) instead of one list() over the whole range, which would load every
+ * value's content into memory before this function got a chance to look at the budget.
+ */
+async function pageByByteBudget(
+  storage: DurableObjectStorage,
+  options: { prefix: string; afterKey?: string; byteBudget: number },
+): Promise<{ entries: [string, unknown][]; next?: string }> {
+  const entries: [string, unknown][] = [];
+  let used = 0;
+  let after = options.afterKey;
+  for (;;) {
+    const batch = await storage.list<unknown>({ prefix: options.prefix, startAfter: after, limit: 1 });
+    const [item] = batch;
+    if (!item) return { entries };
+    const [key, value] = item;
+    const size = relayData(value).length;
+    if (entries.length > 0 && used + size > options.byteBudget) {
+      return { entries, next: after };
+    }
+    entries.push(item);
+    used += size;
+    after = key;
+  }
+}
+
+/** `relay:{recipientFp}:{id}` -> `recipientFp`, or null for a key outside that shape. */
+function recipientFpFromRelayKey(key: string): string | null {
+  return key.match(/^relay:([a-f0-9]{64}):/)?.[1] ?? null;
 }
