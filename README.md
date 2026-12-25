@@ -13,7 +13,13 @@ npm install -g wrangler && wrangler login
 cd cloudflare-worker && npm install && wrangler deploy
 ```
 
-Wrangler prints the worker URL. Verify: `curl -I <url>/` should return HTTP 404 (the root path isn't a route; any response means the Worker is up). In-app Settings → Test Connection checks the real signaling route and expects 426.
+Wrangler prints the worker URL. Verify the real signaling route — any web server, not just this one, can answer 404 at the bare root, so that alone doesn't prove it:
+
+```bash
+curl -I "<url>/signal/$(openssl rand -hex 64)"
+```
+
+This generates 128 random hex characters (never a real fingerprint) and should return HTTP 426 — every deployed Worker answers that way for a plain request to `/signal/<128 hex>` with no WebSocket upgrade. In-app Settings → Test Connection runs the same check against your configured URL.
 
 ---
 
@@ -47,7 +53,7 @@ The emoji verification matters. Skip it and the pairing is MITM-able.
 
 ## 5. Send a voice message
 
-Pull down Quick Settings (drag the VoiceDrop tile in if it's missing). Tap the tile, pick a contact, speak. Tile turns red. Tap again to stop and send. A recording still going at 20 minutes is stopped and sent automatically. If the recipient is unreachable, delivery keeps retrying for up to 30 days (or 30 attempts, whichever comes first) before the message is marked failed. Incoming messages arrive as notifications → Play.
+Pull down Quick Settings (drag the VoiceDrop tile in if it's missing). Tap the tile, pick a contact, speak. Tile turns red. Tap again to stop and send. A recording still going at 20 minutes is stopped and sent automatically. If the recipient is unreachable, delivery keeps retrying for up to 30 days before the message is marked failed. Incoming messages arrive as notifications → Play.
 
 Message history: tap a contact. Delete contact: swipe left. Auto-delete timer (None / 1 h / 24 h / 7 d): overflow menu inside message history.
 
