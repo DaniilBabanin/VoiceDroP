@@ -42,22 +42,28 @@ class MessageRepositoryTest {
         // autoDeleteAfterMs defaults to 0L
     )
 
-    private fun message(uuid: String, contactId: String, direction: Int = MessageEntity.DIRECTION_INBOUND) =
-        MessageEntity(
-            uuid = uuid,
-            contactId = contactId,
-            direction = direction,
-            state = MessageEntity.STATE_OUTBOX,
-            transport = TransportType.UNKNOWN,
-            encryptedFilePath = null,
-            durationMs = 0,
-            deleteAfterMs = 0L,
-            scheduledDeleteAt = 0L,
-            transcription = null,
-            createdAt = System.currentTimeMillis(),
-            sentAt = 0L,
-            deliveredAt = 0L
-        )
+    private fun message(
+        uuid: String,
+        contactId: String,
+        direction: Int = MessageEntity.DIRECTION_INBOUND,
+        createdAt: Long = System.currentTimeMillis(),
+        deliveryState: Int = MessageEntity.DELIVERY_PENDING
+    ) = MessageEntity(
+        uuid = uuid,
+        contactId = contactId,
+        direction = direction,
+        state = MessageEntity.STATE_OUTBOX,
+        transport = TransportType.UNKNOWN,
+        encryptedFilePath = null,
+        durationMs = 0,
+        deleteAfterMs = 0L,
+        scheduledDeleteAt = 0L,
+        transcription = null,
+        createdAt = createdAt,
+        sentAt = 0L,
+        deliveredAt = 0L,
+        delivery_state = deliveryState
+    )
 
     @Test
     fun insertAndRetrieveContact() = runBlocking {
@@ -102,5 +108,26 @@ class MessageRepositoryTest {
         val found = repository.getMessage("find-this-uuid")
         assertNotNull(found)
         assertEquals("find-this-uuid", found!!.uuid)
+    }
+
+    @Test
+    fun getAllContactsWithMeta_carriesTheDeliveryStateOfTheNewestMessageOnly() = runBlocking {
+        val contactId = "f".repeat(64)
+        repository.upsertContact(contact(contactId, "Frank"))
+        repository.insertMessage(
+            message(
+                "older", contactId, MessageEntity.DIRECTION_OUTBOUND,
+                createdAt = 1L, deliveryState = MessageEntity.DELIVERY_GAVE_UP
+            )
+        )
+        repository.insertMessage(
+            message(
+                "newer", contactId, MessageEntity.DIRECTION_OUTBOUND,
+                createdAt = 2L, deliveryState = MessageEntity.DELIVERY_DELIVERED
+            )
+        )
+
+        val meta = repository.getAllContactsWithMeta().first().single { it.contact.id == contactId }
+        assertEquals(MessageEntity.DELIVERY_DELIVERED, meta.lastMessageDeliveryState)
     }
 }

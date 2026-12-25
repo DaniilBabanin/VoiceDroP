@@ -127,8 +127,12 @@ class MessageAdapter(
                 )
             )
 
+            val status = message.displayStatus()
             durationText.text = formatDuration(message.durationMs)
-            infoText.text = buildInfoSpannable(message)
+            infoText.text = buildInfoSpannable(message, status)
+            // A bare "!" glyph doesn't say *why* to a screen reader; spell it out.
+            // Null falls back to reading infoText's own text for every other status.
+            infoText.contentDescription = buildFailureDescription(message, status)
 
             waveformView.setPeaks(message.waveformPeaks)
             waveformView.setProgress(progress)
@@ -164,11 +168,11 @@ class MessageAdapter(
             return "%d:%02d".format(totalSecs / 60, totalSecs % 60)
         }
 
-        private fun buildInfoSpannable(message: MessageEntity): CharSequence {
+        private fun buildInfoSpannable(message: MessageEntity, status: MessageDisplayStatus): CharSequence {
             val sb = SpannableStringBuilder()
             sb.append(formatTimestamp(message.createdAt))
 
-            statusGlyph(message.state)?.let { (glyph, colored) ->
+            statusGlyph(status)?.let { (glyph, colored) ->
                 sb.append("  ·  ")
                 val start = sb.length
                 sb.append(glyph)
@@ -193,14 +197,26 @@ class MessageAdapter(
             return sb
         }
 
-        private fun statusGlyph(state: Int): Pair<String, Boolean>? = when (state) {
-            MessageEntity.STATE_OUTBOX -> "…" to false
-            MessageEntity.STATE_SENT -> "✓" to false
-            MessageEntity.STATE_DELIVERED -> "✓✓" to false
-            MessageEntity.STATE_PLAYED -> "✓✓" to true
-            MessageEntity.STATE_DELETED -> "⌫" to false
-            MessageEntity.STATE_UNDELIVERABLE -> "!" to false
-            else -> null
+        private fun statusGlyph(status: MessageDisplayStatus): Pair<String, Boolean>? = when (status) {
+            MessageDisplayStatus.PENDING -> "…" to false
+            MessageDisplayStatus.SENT -> "✓" to false
+            MessageDisplayStatus.DELIVERED -> "✓✓" to false
+            MessageDisplayStatus.PLAYED -> "✓✓" to true
+            MessageDisplayStatus.DELETED -> "⌫" to false
+            MessageDisplayStatus.FAILED, MessageDisplayStatus.TOO_LARGE -> "!" to false
+        }
+
+        /** Non-null only for the two failure statuses; null lets the view read its own text. */
+        private fun buildFailureDescription(message: MessageEntity, status: MessageDisplayStatus): String? {
+            val ctx = itemView.context
+            val reason = when (status) {
+                MessageDisplayStatus.FAILED -> ctx.getString(R.string.message_status_failed_description)
+                MessageDisplayStatus.TOO_LARGE -> ctx.getString(R.string.message_status_too_large_description)
+                else -> return null
+            }
+            val parts = mutableListOf(formatTimestamp(message.createdAt), reason)
+            transportGlyph(message.transport)?.let { parts += it }
+            return parts.joinToString("  ·  ")
         }
 
         private fun transportGlyph(transport: TransportType): String? = when (transport) {
@@ -226,7 +242,8 @@ class MessageAdapter(
     }
 
     companion object {
-        private val DIFF_CALLBACK = object : DiffUtil.ItemCallback<MessageEntity>() {
+        // internal, not private: unit-tested directly (MessageAdapterDiffTest).
+        internal val DIFF_CALLBACK = object : DiffUtil.ItemCallback<MessageEntity>() {
             override fun areItemsTheSame(a: MessageEntity, b: MessageEntity) = a.uuid == b.uuid
 
             // MessageEntity.equals is uuid-only (ByteArray fields can't safely use

@@ -50,6 +50,8 @@ interface ContactDao {
              WHERE m.contactId = c.id ORDER BY m.createdAt DESC LIMIT 1) AS lastMessageState,
           (SELECT m.durationMs FROM messages m
              WHERE m.contactId = c.id ORDER BY m.createdAt DESC LIMIT 1) AS lastMessageDurationMs,
+          (SELECT m.delivery_state FROM messages m
+             WHERE m.contactId = c.id ORDER BY m.createdAt DESC LIMIT 1) AS lastMessageDeliveryState,
           (SELECT COUNT(*) FROM messages m
              WHERE m.contactId = c.id
                AND m.direction = ${MessageEntity.DIRECTION_INBOUND}

@@ -182,7 +182,8 @@ class ContactListActivity : AppCompatActivity() {
     private fun buildUiState(meta: ContactRowMeta): ContactRowUiState {
         val ctx = this
         val avatar = AvatarFactory.forContact(ctx, meta.contact.id, meta.contact.name)
-        val preview = buildPreviewText(meta)
+        val status = lastMessageStatus(meta)
+        val preview = buildPreviewText(meta, status)
         val timestamp = RelativeTime.format(meta.lastMessageAt, System.currentTimeMillis())
         val isActive = ActiveContactsPrefs.getActiveIds(ctx).contains(meta.contact.id)
         return ContactRowUiState(
@@ -190,6 +191,7 @@ class ContactListActivity : AppCompatActivity() {
             name = meta.contact.name,
             avatarDrawable = avatar,
             previewText = preview,
+            previewDescription = buildPreviewDescription(status),
             timestampText = timestamp,
             badgeCount = meta.unreadCount,
             isActive = isActive,
@@ -197,16 +199,26 @@ class ContactListActivity : AppCompatActivity() {
     }
 
     /**
+     * The one display rule ([messageDisplayStatus]), applied to the contact row's
+     * last message. Null when the contact has no messages at all (the three
+     * `lastMessage*` columns are SQL NULL together in that case).
+     */
+    private fun lastMessageStatus(meta: ContactRowMeta): MessageDisplayStatus? {
+        val direction = meta.lastMessageDirection ?: return null
+        val state = meta.lastMessageState ?: return null
+        return messageDisplayStatus(direction, state, meta.lastMessageDeliveryState ?: MessageEntity.DELIVERY_PENDING)
+    }
+
+    /**
      * §A — preview-text builder. Empty-history rows render the localized italic
      * onboarding hint; otherwise a glyph + duration line with weight/colour cues
      * that mirror [MessageAdapter]'s in-bubble glyphs.
      */
-    private fun buildPreviewText(meta: ContactRowMeta): CharSequence {
+    private fun buildPreviewText(meta: ContactRowMeta, status: MessageDisplayStatus?): CharSequence {
         val ctx = this
         val direction = meta.lastMessageDirection
-        val state = meta.lastMessageState
         val durationMs = meta.lastMessageDurationMs
-        if (direction == null || state == null || durationMs == null) {
+        if (status == null || direction == null || durationMs == null) {
             val empty = ctx.getString(R.string.contact_preview_no_messages)
             val sb = SpannableStringBuilder(empty)
             sb.setSpan(StyleSpan(Typeface.ITALIC), 0, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -215,11 +227,11 @@ class ContactListActivity : AppCompatActivity() {
         val sb = SpannableStringBuilder()
         val duration = formatDurationShort(durationMs)
         if (direction == MessageEntity.DIRECTION_OUTBOUND) {
-            when (state) {
-                MessageEntity.STATE_OUTBOX -> sb.append("…  ")
-                MessageEntity.STATE_SENT -> sb.append("✓  ")
-                MessageEntity.STATE_DELIVERED -> sb.append("✓✓  ")
-                MessageEntity.STATE_PLAYED -> {
+            when (status) {
+                MessageDisplayStatus.PENDING -> sb.append("…  ")
+                MessageDisplayStatus.SENT -> sb.append("✓  ")
+                MessageDisplayStatus.DELIVERED -> sb.append("✓✓  ")
+                MessageDisplayStatus.PLAYED -> {
                     val start = sb.length
                     sb.append("✓✓")
                     sb.setSpan(
@@ -229,12 +241,12 @@ class ContactListActivity : AppCompatActivity() {
                     )
                     sb.append("  ")
                 }
-                MessageEntity.STATE_UNDELIVERABLE -> sb.append("!  ")
-                else -> { /* nothing */ }
+                MessageDisplayStatus.FAILED, MessageDisplayStatus.TOO_LARGE -> sb.append("!  ")
+                MessageDisplayStatus.DELETED -> { /* the row is gone before this can render */ }
             }
             sb.append(duration)
         } else {
-            val unread = state == MessageEntity.STATE_SENT || state == MessageEntity.STATE_DELIVERED
+            val unread = status == MessageDisplayStatus.DELIVERED
             if (unread) {
                 val start = sb.length
                 sb.append("↓ ").append(duration)
@@ -248,6 +260,13 @@ class ContactListActivity : AppCompatActivity() {
             }
         }
         return sb
+    }
+
+    /** Non-null only for the two failure statuses; null lets the view read [buildPreviewText]'s own text. */
+    private fun buildPreviewDescription(status: MessageDisplayStatus?): CharSequence? = when (status) {
+        MessageDisplayStatus.FAILED -> getString(R.string.message_status_failed_description)
+        MessageDisplayStatus.TOO_LARGE -> getString(R.string.message_status_too_large_description)
+        else -> null
     }
 
     private fun formatDurationShort(ms: Int): String {
