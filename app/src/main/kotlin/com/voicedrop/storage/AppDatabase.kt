@@ -8,6 +8,9 @@ import androidx.room.TypeConverter
 import androidx.room.TypeConverters
 
 /**
+ * Schema v8 — v7 → v8 — message reliability: adds the `received_frames` ledger and the
+ * outbox columns for scheduling, reset roles and encrypting again (see Migration_7_8).
+ *
  * Schema v7 — v6 → v7 — Finding #2 / Phase B: adds `pending_outbound_frames.acked_uuid`
  * (nullable BLOB) + a `(contact_id, acked_uuid)` index, and `messages.receipt_resends`
  * (INT NOT NULL DEFAULT 0). Backs idempotent duplicate-DATA RECEIPT handling and the
@@ -18,6 +21,7 @@ import androidx.room.TypeConverters
  * adds the `prekey_epochs` table and wipes ratchet state on all existing contacts
  * (see Migration_4_5). v5 → v6 adds the `waveformPeaks` BLOB column on `messages`
  * (see Migration_5_6). v6 → v7 adds `acked_uuid` + `receipt_resends` (see Migration_6_7).
+ * v7 → v8 adds the ledger; `receipt_resends` is counted there from now on.
  * The fallback policy is `fallbackToDestructiveMigrationOnDowngrade`
  * so upgrades require a real `Migration` while downgrades (sideloading an older APK)
  * still wipe cleanly. The "Pair again" UX is wired up via [RepairNamesStash], which
@@ -30,9 +34,10 @@ import androidx.room.TypeConverters
         PendingActionEntity::class,
         SkippedMessageKeyEntity::class,
         PendingOutboundFrameEntity::class,
-        PrekeyEpochEntity::class
+        PrekeyEpochEntity::class,
+        ReceivedFrameEntity::class
     ],
-    version = 7,
+    version = 8,
     exportSchema = true
 )
 @TypeConverters(AppDatabase.Converters::class)
@@ -44,6 +49,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun pendingOutboundFrameDao(): PendingOutboundFrameDao
     abstract fun skippedMessageKeyDao(): SkippedMessageKeyDao
     abstract fun prekeyEpochDao(): PrekeyEpochDao
+    abstract fun receivedFrameDao(): ReceivedFrameDao
 
     class Converters {
         @TypeConverter
@@ -67,7 +73,7 @@ abstract class AppDatabase : RoomDatabase() {
                         AppDatabase::class.java,
                         "voicedrop.db"
                     )
-                        .addMigrations(Migration_3_4, Migration_4_5, Migration_5_6, Migration_6_7)
+                        .addMigrations(Migration_3_4, Migration_4_5, Migration_5_6, Migration_6_7, Migration_7_8)
                         .fallbackToDestructiveMigrationOnDowngrade(dropAllTables = true)
                         .build()
                         .also {

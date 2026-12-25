@@ -1,5 +1,6 @@
 package com.voicedrop.storage
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
@@ -44,7 +45,25 @@ data class PendingOutboundFrameEntity(
      * DATA / RESET rows. Lets the decrypt path query "is a RECEIPT for X already
      * pending?" without unwrapping the encrypted frame body.
      */
-    val acked_uuid: ByteArray? = null
+    val acked_uuid: ByteArray? = null,
+
+    // --- Scheduling, resets and encrypting again (NEW in v8) ---
+
+    /** The row is not sent before this time. 0 = due at once. */
+    @ColumnInfo(defaultValue = "0")
+    val next_attempt_at: Long = 0L,
+    /** RESET rows only. Null on rows from version 7 whose role is not known yet. */
+    val reset_role: Int? = null,
+    /**
+     * `contacts.reset_epoch` when the frame was sealed. The peer can no longer open a
+     * DATA or RECEIPT frame from another epoch.
+     */
+    @ColumnInfo(defaultValue = "$SESSION_UNKNOWN")
+    val session_epoch: Int = SESSION_UNKNOWN,
+    /** DATA rows: the [com.voicedrop.crypto.MessagePayload] kind, so the payload can be built again. */
+    val payload_kind: Int? = null,
+    /** DATA rows for PLAYED and DELETE: the message they refer to. */
+    val target_uuid: ByteArray? = null
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -58,5 +77,13 @@ data class PendingOutboundFrameEntity(
         const val FRAME_KIND_DATA = 0
         const val FRAME_KIND_RESET = 1
         const val FRAME_KIND_RECEIPT = 2
+
+        /** Our own request for a reset. Kept until the peer's reply arrives. */
+        const val RESET_ROLE_INITIATION = 0
+        /** Our answer to the peer's request. Kept until the peer uses the new session. */
+        const val RESET_ROLE_REPLY = 1
+
+        /** Not sealed for any known session; must be encrypted before sending. */
+        const val SESSION_UNKNOWN = -1
     }
 }
