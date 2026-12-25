@@ -79,9 +79,6 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE contactId = :contactId ORDER BY createdAt ASC")
     fun getByContact(contactId: String): Flow<List<MessageEntity>>
 
-    // STATE_DELETED no longer gets written (deletion removes the row — see
-    // MessageRepository.deleteMessageWithBlobCleanup); the guard stays because an
-    // old-version row migrated before Migration_7_8's sweep could still carry it.
     @Query("SELECT * FROM messages WHERE scheduledDeleteAt > 0 AND scheduledDeleteAt <= :now AND state != ${MessageEntity.STATE_DELETED}")
     suspend fun getScheduledDeletes(now: Long): List<MessageEntity>
 

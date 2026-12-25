@@ -242,7 +242,7 @@ class MessageAdapter(
     }
 
     companion object {
-        // internal, not private: unit-tested directly (MessageAdapterDiffTest).
+        // internal, not private: unit-tested directly (MessageDisplayDiffTest).
         internal val DIFF_CALLBACK = object : DiffUtil.ItemCallback<MessageEntity>() {
             override fun areItemsTheSame(a: MessageEntity, b: MessageEntity) = a.uuid == b.uuid
 

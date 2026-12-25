@@ -64,7 +64,7 @@ class ContactAdapter(
     }
 
     companion object {
-        // internal, not private: unit-tested directly (ContactAdapterDiffTest).
+        // internal, not private: unit-tested directly (MessageDisplayDiffTest).
         internal val DIFF_CALLBACK = object : DiffUtil.ItemCallback<ContactRowUiState>() {
             override fun areItemsTheSame(a: ContactRowUiState, b: ContactRowUiState) = a.id == b.id
 

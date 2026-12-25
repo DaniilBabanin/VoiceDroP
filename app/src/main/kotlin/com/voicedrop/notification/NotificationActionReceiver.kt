@@ -99,11 +99,9 @@ class NotificationActionReceiver : BroadcastReceiver() {
      * INBOUND there — i.e. one the requester themselves sent — so on the original
      * sender's phone this targets their OUTBOUND row and never matches: it does not
      * remove the sender's copy (see `a recipient's local delete cannot touch the
-     * sender's own copy or file` in InboundFrameProcessorTest). Kept anyway — not
-     * this package's call to make — and harmless either way; transmits no-op'd
-     * here, the row lands in the v2 outbox and the running service's
-     * `PendingOutboxReplay` picks it up. We send an ACTION_FLUSH_OUTBOX intent to
-     * nudge that immediately.
+     * sender's own copy or file` in InboundFrameProcessorTest). Nothing is
+     * transmitted here: the row lands in the outbox, and ACTION_FLUSH_OUTBOX wakes
+     * the service that sends it.
      */
     private suspend fun sendRemoteDelete(
         context: Context,
