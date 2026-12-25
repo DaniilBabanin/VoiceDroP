@@ -19,7 +19,7 @@ For security vulnerability reporting and the cryptography export notice, see [SE
 - **The Cloudflare Worker** used for signaling and relay sees ciphertext, IP addresses, connection timing, and stable per-contact key fingerprints — but no plaintext audio, display names, or decryption keys.
 - **STUN servers** (Cloudflare and Google) see your public IP address and UDP port when the app performs NAT discovery.
 - **Forward secrecy applies in transit, not at rest.** Per-message keys protect past traffic against a key compromise, but messages already stored on your device are readable by anyone who can read your device's storage (see Section 5).
-- **Deleting a message removes only your own copy.** Today, the only delete control is on a message you've received; deleting it does not remove the sender's copy of what they sent you — there is no technical way, today, to do that remotely. See Section 6.
+- **Deleting a message removes only your own copy.** The other person keeps theirs, and there is currently no way to remove it remotely. See Section 6.
 
 ---
 
@@ -97,12 +97,14 @@ VoiceDrop encrypts every message with a Double Ratchet: an X25519 DH ratchet fee
 
 ## 6. Delete propagation across devices
 
-Today, the only delete control is on a message you've received — there is no action to delete a message you've sent from your own device, beyond clearing app data or uninstalling. When you delete a received message, the app:
+You can delete a single message you received, from its notification. A message you sent can only be removed together with the whole conversation, by deleting the contact, or by clearing app data or uninstalling. Deleting a contact removes its messages and the received-frame record described in Section 2 from your device, and sends nothing to the other person.
+
+When you delete a received message, the app:
 
 1. Removes that message's database row completely on your device, and overwrites its audio file with zeros in place before removing it — unless that same recording was also sent to other contacts, in which case the file is kept on disk until no remaining message row still references it. (Note: on flash storage with wear leveling, the overwrite is best-effort — old data may persist on remapped physical blocks. The app does not perform cryptographic erasure of the underlying flash cells.) The received-frame record described in Section 2 is not affected by deleting a message; it stays on its own 100-day schedule so a redelivery of the deleted message is still recognized.
 2. Sends the original sender an encrypted delete request — queued in your local outbox the same way a voice message is, not as a separate notice on the signaling channel.
 
-**That request does not remove anything from the sender's device.** The app only ever deletes a message it can match as one the requesting contact originally sent to it; it will not delete a message it sent itself, even on a matching request from that same contact — this is a deliberate guard against one contact being able to make your app delete something you sent to someone else. Since the only delete action today is on a message you've received, every delete request your device sends is, on the other end, exactly the message the original sender sent — the case their app always ignores. In short: deleting a message removes your own copy. The sender keeps theirs, and there is currently no way to remove it remotely, regardless of whether they're online.
+**That request does not remove anything from the sender's device.** The app deletes a message on request only if the person asking is the one who sent it, so that nobody can make your app delete what you sent. Your request is about a message the other person sent, so their app ignores it. In short: deleting removes your own copy. The sender keeps theirs, whether or not they are online.
 
 ---
 
@@ -111,7 +113,7 @@ Today, the only delete control is on a message you've received — there is no a
 The per-contact auto-delete timer (None / 1 h / 24 h / 7 d) affects messages your contact has set on **their** copy of the conversation; the timer is enforced on the device that holds the message.
 
 - **Messages you receive:** the timer starts when delivery completes on your device. After the interval elapses, the database row is removed and the audio file is unlinked, with the same flash-storage caveat described in Section 6.
-- **Messages you send:** your local outbound copy is **not** auto-deleted. Sent messages remain on your device until you delete them manually or uninstall the app.
+- **Messages you send:** your local outbound copy is **not** auto-deleted. Sent messages remain on your device until you delete the contact, clear app data or uninstall the app.
 
 You are solely responsible for compliance with any legal hold, e-discovery, regulatory retention, or evidence-preservation obligation that may apply to communications you send or receive. If you are subject to such obligations, set auto-delete to **None** and do not delete messages manually. VoiceDrop is not designed or warranted as a record-keeping system for any regulated communication (including HIPAA, GLBA, SOX, MiFID, or similar regimes).
 
@@ -167,8 +169,8 @@ Voice recordings may contain protected health information, biometric voiceprints
 
 | Where | What | How long |
 |---|---|---|
-| Your device | Message audio, contacts, settings | Until you delete a message, the auto-delete timer expires it (receiving side only), you clear app data, or you uninstall. |
-| Your device | Received-frame record (contact, frame ID, time received, receipt-resend count) | 100 days, including after the message itself is deleted. |
+| Your device | Message audio, contacts, settings | Until you delete the message or the contact, the auto-delete timer expires it (receiving side only), you clear app data, or you uninstall. |
+| Your device | Received-frame record (contact, frame ID, time received, receipt-resend count) | 100 days, also after the message itself is deleted, or until you delete the contact. |
 | Your Cloudflare Worker | Relayed ciphertext blobs | Until the recipient acknowledges pickup, or 7 days, whichever comes first. |
 | Cloudflare edge / STUN | IP-level operational logs | Per Cloudflare's published retention policy. |
 | Google STUN | IP-level operational logs | Per Google's published retention policy. |
