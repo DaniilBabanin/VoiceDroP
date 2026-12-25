@@ -122,7 +122,9 @@ type WsAttach = {
   authedFp?: string; // hex; set after proof verification
 };
 
-// Pending relay frames live at relay:{recipientFp}:{uuid} as {d: base64, t: ms}.
+// Pending relay frames live at relay:{recipientFp}:{id} as {d: base64, t: ms}.
+// The id is the SHA-256 of the frame (64 hex), so a repeated upload lands on the
+// stored copy. Entries written by older versions have a random UUID as id.
 type RelayEntry = { d: string; t: number };
 
 const RELAY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -151,23 +153,27 @@ export class SignalingRoom implements DurableObject {
         return new Response('Payload Too Large', { status: 413 });
       }
       const pending = await this.state.storage.list({ prefix: `relay:${recipientFp}:` });
-      if (pending.size >= MAX_PENDING_PER_RECIPIENT) {
-        return new Response('Too Many Pending Frames', { status: 429 });
-      }
-      const base64 = toBase64(new Uint8Array(body));
-      const uuid = crypto.randomUUID();
-      const storageKey = `relay:${recipientFp}:${uuid}`;
-      const entry: RelayEntry = { d: base64, t: Date.now() };
-      await this.state.storage.put(storageKey, entry);
-      // Expire undelivered frames instead of storing them (billed) forever.
-      if ((await this.state.storage.getAlarm()) === null) {
-        await this.state.storage.setAlarm(Date.now() + RELAY_SWEEP_INTERVAL_MS);
+      const id = toHex(new Uint8Array(await crypto.subtle.digest('SHA-256', body)));
+      const storageKey = `relay:${recipientFp}:${id}`;
+      // A sender that lost our response retries with identical bytes. That must
+      // succeed even at the cap, and must not restart the stored copy's TTL.
+      const alreadyStored = pending.has(storageKey);
+      if (!alreadyStored) {
+        if (pending.size >= MAX_PENDING_PER_RECIPIENT) {
+          return new Response('Too Many Pending Frames', { status: 429 });
+        }
+        const entry: RelayEntry = { d: toBase64(new Uint8Array(body)), t: Date.now() };
+        await this.state.storage.put(storageKey, entry);
+        // Expire undelivered frames instead of storing them (billed) forever.
+        if ((await this.state.storage.getAlarm()) === null) {
+          await this.state.storage.setAlarm(Date.now() + RELAY_SWEEP_INTERVAL_MS);
+        }
       }
 
       const recipient = this.primaryFor(recipientFp);
       if (recipient) {
         try {
-          recipient.send(JSON.stringify({ type: 'outbox_ping', count: pending.size + 1 }));
+          recipient.send(JSON.stringify({ type: 'outbox_ping', count: pending.size + (alreadyStored ? 0 : 1) }));
         } catch (e) {
           console.log(`relay outbox_ping error: ${e}`);
         }
