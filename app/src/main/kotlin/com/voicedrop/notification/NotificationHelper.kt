@@ -10,6 +10,7 @@ import android.net.Uri
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import com.voicedrop.R
+import com.voicedrop.service.VoiceDropService
 import com.voicedrop.storage.ContactEntity
 
 class NotificationHelper(private val context: Context) : IncomingNotifier {
@@ -119,11 +120,26 @@ class NotificationHelper(private val context: Context) : IncomingNotifier {
     }
 
     fun buildRecordingNotification(contactName: String, startTimeMillis: Long): Notification {
+        // Stop and send goes straight to the running foreground service, the
+        // same intent the in-chat stop tap uses; RecordingController already
+        // no-ops a stop/cancel that arrives after the recording ended.
+        val stopAndSendIntent = PendingIntent.getForegroundService(
+            context,
+            REQUEST_CODE_RECORD_STOP,
+            VoiceDropService.recordStopIntent(context),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val cancelIntent = PendingIntent.getForegroundService(
+            context,
+            REQUEST_CODE_RECORD_CANCEL,
+            VoiceDropService.recordCancelIntent(context),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
         // Lockscreen shows only the redacted public version — the "recording"
         // fact stays glanceable but the recipient name is keyguard-gated.
         val publicVersion = NotificationCompat.Builder(context, CHANNEL_RECORDING)
             .setSmallIcon(R.drawable.ic_tile_recording)
-            .setContentTitle("🔴 Recording — tap to stop")
+            .setContentTitle("🔴 Recording")
             .setOngoing(true)
             .setWhen(startTimeMillis)
             .setShowWhen(true)
@@ -132,7 +148,7 @@ class NotificationHelper(private val context: Context) : IncomingNotifier {
             .build()
         return NotificationCompat.Builder(context, CHANNEL_RECORDING)
             .setSmallIcon(R.drawable.ic_tile_recording)
-            .setContentTitle("🔴 Recording — tap to stop")
+            .setContentTitle("🔴 Recording")
             .setContentText("To: $contactName")
             .setOngoing(true)
             .setWhen(startTimeMillis)
@@ -141,6 +157,8 @@ class NotificationHelper(private val context: Context) : IncomingNotifier {
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPublicVersion(publicVersion)
+            .addAction(R.drawable.ic_tile_idle, "Stop and send", stopAndSendIntent)
+            .addAction(R.drawable.ic_tile_idle, "Cancel", cancelIntent)
             .build()
     }
 
@@ -201,5 +219,7 @@ class NotificationHelper(private val context: Context) : IncomingNotifier {
     companion object {
         const val CHANNEL_MESSAGES = "voicedrop_messages"
         const val CHANNEL_RECORDING = "voicedrop_recording"
+        private const val REQUEST_CODE_RECORD_STOP = 2000
+        private const val REQUEST_CODE_RECORD_CANCEL = 2001
     }
 }
