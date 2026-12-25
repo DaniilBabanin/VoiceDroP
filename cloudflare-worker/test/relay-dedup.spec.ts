@@ -172,6 +172,16 @@ describe('a new app that keeps one frame on purpose comes to rest', () => {
 });
 
 describe('pending count stays accurate without loading frame content', () => {
+  it('a full pull repairs a count that an older Worker version left too high', async () => {
+    const room = new TestRoom();
+    await room.withStorage((storage) => storage.put(`relay_count:${room.recipientFp}`, PENDING_CAP));
+    expect((await room.upload(bytes(1))).status).toBe(429);
+
+    expect((await room.pull()).ids).toEqual([]);
+
+    expect((await room.upload(bytes(1))).status).toBe(200);
+  });
+
   it('frees capacity on ack so new uploads can use it', async () => {
     const room = new TestRoom();
     await room.withStorage(async (storage) => {

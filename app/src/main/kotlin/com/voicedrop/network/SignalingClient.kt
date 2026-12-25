@@ -213,10 +213,10 @@ class SignalingClient(
         }
         val result = kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { waiter.await() }
         if (result == null) {
-            // Only the caller whose wait this still is clears it — a later caller must
-            // still be able to start a new refresh, but one that is also sharing this
-            // same wait (a longer timeout, say) is left to resolve or time out on its own.
+            // Ends the wait for everyone sharing it: once tokenWaiter is cleared, no
+            // answer can reach them any more, and the next call asks again.
             synchronized(tokenRefreshLock) { if (tokenWaiter === waiter) tokenWaiter = null }
+            waiter.complete(null)
         }
         return result
     }

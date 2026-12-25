@@ -300,6 +300,18 @@ class SignalingClientTest {
     }
 
     @Test
+    fun ensureFreshToken_timeoutEndsTheWaitOfEveryoneSharingIt() = runBlocking {
+        drainHandshakeFromClient()
+        val first = async(Dispatchers.IO) { client.ensureFreshToken(timeoutMs = 500) }
+        nextServerMessage() // first's auth_request, which is never answered
+
+        val second = async(Dispatchers.IO) { client.ensureFreshToken(timeoutMs = 60_000) }
+
+        assertEquals(null, withTimeout(5_000L) { first.await() })
+        assertEquals("second does not wait for an answer that cannot reach it", null, withTimeout(5_000L) { second.await() })
+    }
+
+    @Test
     fun ensureFreshToken_timeoutLeavesTheNextRefreshWorking() = runBlocking {
         drainHandshakeFromClient()
 

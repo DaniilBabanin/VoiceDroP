@@ -8,31 +8,17 @@ export interface Env {
   SIGNALING_ROOM: DurableObjectNamespace;
 }
 
-// Largest frame the app will ever send. Cloudflare's current Durable Objects limits page
-// (read 2026-12-25) states "key and value combined cannot exceed 8 MB" for SQLite-backed
-// storage (wrangler.toml sets new_sqlite_classes, so that page applies to this Worker).
-// That is NOT what this Worker's storage actually does, measured 2026-12-25 against the
-// pinned workerd 1.20260611.1 (the same engine `wrangler dev`/deploy uses): storing a
-// `relay:{fp}:{id}` key with a `{d,t}` value throws "string or blob too big: SQLITE_TOOBIG"
-// above roughly 2.2 MB combined — confirmed three ways (a bare string value, a {d,t}
-// object value, and a value written through storage.sql.exec on a plain table), so it is
-// not specific to the key-value compatibility shim. A cached/preview copy of Cloudflare's
-// own limits page agrees, giving "2 MB" rather than "8 MB" for the same row. Verified
-// (measured) overrides the live page's higher claim here: 1_500_000 bytes of body becomes
-// exactly 2_000_000 bytes of base64 (clean, since 1_500_000 % 3 == 0), leaving the key
-// (<=135 B) and the {d,t} JSON wrapper (<=26 B) comfortably under the ~2.2 MB a value has
-// actually been seen to fail above. RatchetEncryptAndSend.MAX_FRAME_BYTES in the app is
-// still 5_767_168 (the value this Worker was briefed to use before this was measured) —
-// the two now disagree and the app side needs the same correction; see the handoff report.
-const MAX_RELAY_BODY = 1_500_000;
+// Largest frame accepted, equal to RatchetEncryptAndSend.MAX_FRAME_BYTES in the app.
+// Cloudflare stores at most 8 MB per key and value together (limits page, read
+// 2026-12-26). 5_767_168 bytes become 7_689_560 in base64, which leaves room for the key
+// and the { d, t } wrapper. Measured 2026-12-26 with our compatibility date: workerd
+// 2026-12-17 stores 8_300_000 characters and refuses 8_400_000. workerd 2026-06-11
+// already refuses 2_200_000, so an old local engine says nothing about production.
+const MAX_RELAY_BODY = 5_767_168;
 
-// Bounds one /pull page, and one alarm-sweep chunk (see SignalingRoom.alarm), by the
-// stored base64 bytes they touch rather than by entry count: a page must hold the largest
-// single frame (2_000_000 B above) without a second page, with room left for a couple of
-// small control frames, while staying far under the phone's memory and the Durable
-// Object's ~128 MB — a mailbox can hold up to MAX_PENDING_PER_RECIPIENT entries at that
-// size each. 2 MiB rounds that up to a clean number; reasoned, not separately measured,
-// 2026-12-25.
+// Stored base64 bytes per /pull page and per alarm-sweep chunk. A larger frame gets a
+// page of its own, so a page never needs much more memory than one budget plus one
+// frame, far below the 128 MB of an isolate. Reasoned, not measured, 2026-12-25.
 const PAGE_BYTE_BUDGET = 2 * 1024 * 1024;
 
 export default {
@@ -276,6 +262,11 @@ export class SignalingRoom implements DurableObject {
         const frames = page.entries.map(([, data]) => relayData(data));
         const ids = page.entries.map(([key]) => key.slice(prefix.length));
         const next = page.next?.slice(prefix.length);
+        // This page is the whole mailbox, so its length is the true count. Repairs a
+        // counter left wrong by a rollback to a Worker version that deletes without counting.
+        if (cursor === null && !next && (await this.pendingCount(recipientFp)) !== ids.length) {
+          await this.state.storage.put(this.countKey(recipientFp), ids.length);
+        }
         return new Response(JSON.stringify({ frames, ids, ...(next ? { next } : {}) }), { status: 200 });
       } catch (e) {
         console.log(`pull error: ${e}`);

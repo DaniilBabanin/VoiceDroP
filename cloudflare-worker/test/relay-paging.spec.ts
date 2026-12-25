@@ -3,7 +3,7 @@ import { TestRoom, bytes } from './relay-helpers';
 
 // Mirror src/index.ts; not exported, same as PENDING_CAP in relay-dedup.spec.ts.
 const PAGE_BYTE_BUDGET = 2 * 1024 * 1024;
-const MAX_RELAY_BODY = 1_500_000;
+const MAX_RELAY_BODY = 5_767_168;
 
 function filledEntry(sizeBytes: number) {
   return { d: 'A'.repeat(sizeBytes), t: Date.now() };
@@ -133,8 +133,8 @@ describe('relay body size limit', () => {
     expect((await room.upload(maxBody)).status).toBe(200);
     const { frames } = await room.pull();
     expect(frames).toHaveLength(1);
-    const got = Uint8Array.from(atob(frames[0]), (c) => c.charCodeAt(0));
-    expect(got).toEqual(maxBody);
+    // Buffer.compare, not toEqual: toEqual walks millions of elements in seconds.
+    expect(Buffer.compare(Buffer.from(frames[0], 'base64'), Buffer.from(maxBody))).toBe(0);
 
     const overBody = new Uint8Array(MAX_RELAY_BODY + 1);
     expect((await room.upload(overBody)).status).toBe(413);
