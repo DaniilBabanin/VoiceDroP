@@ -3,6 +3,7 @@ package com.voicedrop.storage
 import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.Query
+import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -78,11 +79,11 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE contactId = :contactId ORDER BY createdAt ASC")
     fun getByContact(contactId: String): Flow<List<MessageEntity>>
 
+    // STATE_DELETED no longer gets written (deletion removes the row — see
+    // MessageRepository.deleteMessageWithBlobCleanup); the guard stays because an
+    // old-version row migrated before Migration_7_8's sweep could still carry it.
     @Query("SELECT * FROM messages WHERE scheduledDeleteAt > 0 AND scheduledDeleteAt <= :now AND state != ${MessageEntity.STATE_DELETED}")
     suspend fun getScheduledDeletes(now: Long): List<MessageEntity>
-
-    @Query("UPDATE messages SET state = ${MessageEntity.STATE_DELETED}, encryptedFilePath = NULL WHERE uuid = :uuid")
-    suspend fun markDeleted(uuid: String)
 
     @Query("SELECT * FROM messages WHERE state = ${MessageEntity.STATE_OUTBOX} AND createdAt < :olderThanMs")
     suspend fun getExpiredOutbox(olderThanMs: Long): List<MessageEntity>
@@ -104,6 +105,20 @@ interface MessageDao {
 
     @Query("DELETE FROM messages WHERE uuid = :uuid")
     suspend fun deleteByUuid(uuid: String): Int
+
+    /**
+     * Deletes [uuid] and, in the same transaction, counts what is left at [path] — so
+     * two concurrent deletes of rows sharing one file can never both see "nothing left"
+     * and both wipe it (or both see "something left" and neither does): SQLite's writer
+     * lock serializes the two transactions, so whichever runs second always sees the
+     * first one's delete already applied. -1 means this call deleted nothing (someone
+     * else already removed [uuid]) — the caller must not touch the file on its account.
+     */
+    @Transaction
+    suspend fun deleteAndCountRemaining(uuid: String, path: String?): Int {
+        if (deleteByUuid(uuid) == 0) return -1
+        return if (path == null) 0 else countByEncryptedFilePath(path)
+    }
 
     /**
      * §D — lazy backfill of cached waveform peaks on first playback. The

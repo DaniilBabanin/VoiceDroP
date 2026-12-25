@@ -16,6 +16,11 @@ val Migration_7_8 = object : Migration(7, 8) {
     override fun migrate(db: SupportSQLiteDatabase) {
         createReceivedFrames(db)
         fillReceivedFrames(db)
+        // Deletion now removes the row outright — no soft-deleted placeholder. A row
+        // soft-deleted by an older version must disappear too, once its frame id is
+        // safely in the ledger above (inbound soft deletes already nulled their path,
+        // so there is no file to clean up here).
+        db.execSQL("DELETE FROM messages WHERE state = ${MessageEntity.STATE_DELETED}")
         addOutboxColumns(db)
         db.execSQL("ALTER TABLE contacts ADD COLUMN reset_started_at INTEGER NOT NULL DEFAULT 0")
         assignResetRoles(db)

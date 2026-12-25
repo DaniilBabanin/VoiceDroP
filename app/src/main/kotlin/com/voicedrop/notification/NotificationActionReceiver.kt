@@ -45,14 +45,16 @@ class NotificationActionReceiver : BroadcastReceiver() {
                 val pendingResult = goAsync()
                 scope.launch {
                     try {
+                        // Unconditional: a stale tap on an already-gone message (e.g. it
+                        // raced AutoDeleteWorker's sweep) should still clear the notification.
+                        notificationHelper.cancelNotification(uuid.hashCode())
                         val message = repository.getMessage(uuid) ?: return@launch
 
-                        // Local DELETE — refcount-aware: the audio file is wiped only when
-                        // no other recipient's row still references it (fan-out safe).
-                        // Sender-side handling is unchanged from v1 per dr17.5 — only the
-                        // outbound wire encoding changes.
-                        repository.markDeletedWithBlobRefcount(message)
-                        notificationHelper.cancelNotification(uuid.hashCode())
+                        // Local DELETE — removes the row outright, no soft-deleted placeholder. Refcount-aware:
+                        // the audio file is wiped only when no other recipient's row still
+                        // references it (fan-out safe). Sender-side handling is unchanged
+                        // from v1 per dr17.5 — only the outbound wire encoding changes.
+                        repository.deleteMessageWithBlobCleanup(message)
 
                         val targetUuidObj = runCatching { UUID.fromString(uuid) }.getOrNull() ?: return@launch
                         sendRemoteDelete(context, db, message.contactId, targetUuidObj)
@@ -92,11 +94,16 @@ class NotificationActionReceiver : BroadcastReceiver() {
     }
 
     /**
-     * DR17.5 W7 — wire shape changed but the protocol stays: a DELETE on the local
-     * side ALSO sends a DELETE-kind inner plaintext through the ratchet so the peer
-     * deletes their copy. Transmits no-op'd here — the row lands in the v2 outbox
-     * and the running service's `PendingOutboxReplay` picks it up. We send an
-     * ACTION_FLUSH_OUTBOX intent to nudge that immediately.
+     * Sends a DELETE-kind inner plaintext through the ratchet, keyed by our own
+     * inbound row's id. [InboundFrameProcessor] only retracts a row with direction
+     * INBOUND there — i.e. one the requester themselves sent — so on the original
+     * sender's phone this targets their OUTBOUND row and never matches: it does not
+     * remove the sender's copy (see `a recipient's local delete cannot touch the
+     * sender's own copy or file` in InboundFrameProcessorTest). Kept anyway — not
+     * this package's call to make — and harmless either way; transmits no-op'd
+     * here, the row lands in the v2 outbox and the running service's
+     * `PendingOutboxReplay` picks it up. We send an ACTION_FLUSH_OUTBOX intent to
+     * nudge that immediately.
      */
     private suspend fun sendRemoteDelete(
         context: Context,

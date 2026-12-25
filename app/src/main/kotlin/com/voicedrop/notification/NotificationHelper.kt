@@ -101,7 +101,7 @@ class NotificationHelper(private val context: Context) : IncomingNotifier {
             .setContentText("Voice message ($duration)")
             .addAction(R.drawable.ic_tile_idle, "▶ Play", playIntent)
             .addAction(R.drawable.ic_tile_idle, "↗ Share", shareIntent)
-            .addAction(R.drawable.ic_tile_idle, "🗑 Delete", deleteIntent)
+            .addAction(R.drawable.ic_tile_idle, context.getString(R.string.notification_action_delete), deleteIntent)
             .setAutoCancel(false)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)

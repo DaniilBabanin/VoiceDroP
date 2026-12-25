@@ -180,6 +180,23 @@ class PlayedInboundHandlerTest {
     }
 
     @Test
+    fun played_for_an_already_hard_deleted_message_is_noop() = runBlocking {
+        // Deletion now removes the row outright (no STATE_DELETED tombstone). A PLAYED
+        // receipt for a message deleted — auto-delete or notification — before the
+        // receipt arrived must not crash and must not create anything.
+        val contactId = "6".repeat(64)
+        val (hex32, uuid) = uuidPair(0xAA.toByte())
+        seedContact(contactId)
+        // No seedOutboundMessage call — the row simply does not exist.
+
+        val handler = PlayedInboundHandler(db, clock = { 11_000L })
+        val outcome = handler.applyInsideTxn(contactId, uuid)
+
+        assertSame(PlayedInboundHandler.Outcome.NoChange, outcome)
+        assertEquals(null, db.messageDao().getByUuid(hex32))
+    }
+
+    @Test
     fun duplicate_played_under_mutex_is_idempotent() = runBlocking {
         val contactId = "4".repeat(64)
         val (hex32, uuid) = uuidPair(0x99.toByte())

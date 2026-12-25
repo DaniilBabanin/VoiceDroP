@@ -2,6 +2,9 @@ package com.voicedrop.storage
 
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -113,6 +116,57 @@ class MessageFileRefcountTest {
         repo.deleteMessageWithBlobCleanup(db.messageDao().getByUuid("u1")!!)
 
         assertEquals(0, db.messageDao().countByEncryptedFilePath(path))
+    }
+
+    @Test
+    fun deleteAndCountRemaining_secondCallOnAnAlreadyDeletedRowIsANoOp() = runBlocking {
+        val path = File(tmpDir, "solo.opus").apply { writeText("opus") }.absolutePath
+        repo.insertMessage(makeRow("u1", "c1", path))
+
+        assertEquals("first call: nothing else references it", 0, db.messageDao().deleteAndCountRemaining("u1", path))
+        assertEquals(
+            "second call: the row is already gone — must not recompute remaining as 0",
+            -1, db.messageDao().deleteAndCountRemaining("u1", path)
+        )
+    }
+
+    @Test
+    fun deleteMessageWithBlobCleanup_concurrentDeletesOfTheSameRowNeverThrowAndFileEndsGone() = runBlocking {
+        repeat(20) { i ->
+            val file = File(tmpDir, "same-$i.opus").apply { writeText("opus") }
+            val snapshot = makeRow("same-$i", "c1", file.absolutePath)
+            repo.insertMessage(snapshot)
+
+            // Two callers racing on the exact same row — e.g. AutoDeleteWorker's sweep
+            // and a notification delete tap landing at once.
+            coroutineScope {
+                launch(Dispatchers.Default) { repo.deleteMessageWithBlobCleanup(snapshot) }
+                launch(Dispatchers.Default) { repo.deleteMessageWithBlobCleanup(snapshot) }
+            }
+
+            assertFalse("iteration $i: file must be gone", file.exists())
+            assertEquals(0, db.messageDao().countByEncryptedFilePath(file.absolutePath))
+        }
+    }
+
+    @Test
+    fun deleteMessageWithBlobCleanup_concurrentDeletesOfTwoRowsSharingAFileLeaveItGoneExactlyOnce() = runBlocking {
+        repeat(20) { i ->
+            val file = File(tmpDir, "shared-$i.opus").apply { writeText("opus") }
+            val path = file.absolutePath
+            repo.insertMessage(makeRow("ra-$i", "c1", path))
+            repo.insertMessage(makeRow("rb-$i", "c2", path))
+            val rowA = db.messageDao().getByUuid("ra-$i")!!
+            val rowB = db.messageDao().getByUuid("rb-$i")!!
+
+            coroutineScope {
+                launch(Dispatchers.Default) { repo.deleteMessageWithBlobCleanup(rowA) }
+                launch(Dispatchers.Default) { repo.deleteMessageWithBlobCleanup(rowB) }
+            }
+
+            assertFalse("iteration $i: file must be gone once both rows are", file.exists())
+            assertEquals(0, db.messageDao().countByEncryptedFilePath(path))
+        }
     }
 
     @Test

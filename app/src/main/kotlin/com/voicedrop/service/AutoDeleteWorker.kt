@@ -36,9 +36,9 @@ class AutoDeleteWorker(context: Context, params: WorkerParameters) :
         val now = System.currentTimeMillis()
         val scheduled = repository.getScheduledDeletes(now)
         for (message in scheduled) {
-            // Refcount-aware: shared fan-out blobs are preserved until the
-            // last recipient's row is deleted.
-            repository.markDeletedWithBlobRefcount(message)
+            // Removes the row outright, no soft-deleted placeholder. Refcount-aware:
+            // shared fan-out blobs are preserved until the last recipient's row is deleted.
+            repository.deleteMessageWithBlobCleanup(message)
             notificationHelper.cancelNotification(message.uuid.hashCode())
         }
     }

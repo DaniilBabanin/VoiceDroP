@@ -52,20 +52,40 @@ class Migration7To8Test {
     }
 
     @Test
-    fun receivedMessages_areInTheLedger_includingDeletedOnes() {
+    fun receivedMessages_areInTheLedger_includingDeletedOnes() = runBlocking {
         createVersion7 {
             contact(healthy)
             message(inboundId(1), healthy, INBOUND, state = 2, createdAt = 10, deliveredAt = 20, receiptResends = 3)
             message(inboundId(2), healthy, INBOUND, state = 4, createdAt = 30, deliveredAt = 0)
             message(outboundId(3), healthy, OUTBOUND, state = 1, createdAt = 40)
         }
-        val ledger = openVersion8().receivedFrameDao()
+        val version8 = openVersion8()
+        val ledger = version8.receivedFrameDao()
 
         val first = ledger.find(healthy, uuid(1))!!
         assertEquals(20L, first.received_at)
         assertEquals("the resend budget carries over", 3, first.receipt_resends)
         assertEquals("falls back to createdAt", 30L, ledger.find(healthy, uuid(2))!!.received_at)
         assertNull("sent messages are not received frames", ledger.find(healthy, uuid(3)))
+        assertNull(
+            "decision 4: a soft-deleted row disappears once its frame is in the ledger",
+            version8.messageDao().getByUuid(inboundId(2))
+        )
+    }
+
+    @Test
+    fun softDeletedOutboundRows_alsoDisappear() = runBlocking {
+        createVersion7 {
+            contact(healthy)
+            // Outbound rows have no ledger entry (fillReceivedFrames only reads INBOUND),
+            // so this one must be swept purely on state, independent of that step.
+            message(outboundId(1), healthy, OUTBOUND, state = 4, createdAt = 10)
+            message(outboundId(2), healthy, OUTBOUND, state = 1, createdAt = 10)
+        }
+        val messages = openVersion8().messageDao()
+
+        assertNull(messages.getByUuid(outboundId(1)))
+        assertNotNull(messages.getByUuid(outboundId(2)))
     }
 
     @Test
