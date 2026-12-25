@@ -17,6 +17,7 @@ import javax.crypto.Mac
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -698,6 +699,31 @@ class PersistenceInvariantsTest {
 
         val bob = bobDb.contactDao().getById(pair.bobContactId)!!
         assertEquals(1, bob.consecutive_aead_failures)
+    }
+
+    /** Handing a frame over can take minutes. Receiving from that contact must go on meanwhile. */
+    @Test
+    fun send_releasesTheContactBeforeTransmitting() = runBlocking {
+        val pair = bootstrapPair()
+        seedAliceContact(pair)
+        var wasLocked: Boolean? = null
+        sender(pair, transmit = { contactId, _ -> wasLocked = ContactMutexRegistry.forContact(contactId).isLocked })
+            .encryptAndSend(pair.aliceContactId, "x".toByteArray()) { _, _, _ -> null }
+        assertEquals(false, wasLocked)
+    }
+
+    /** Otherwise the caller goes on after its service was stopped. */
+    @Test
+    fun send_cancelledWhileTransmitting_isNotSwallowed() = runBlocking {
+        val pair = bootstrapPair()
+        seedAliceContact(pair)
+        val sender = sender(pair, transmit = { _, _ -> throw CancellationException("stopped") })
+        try {
+            sender.encryptAndSend(pair.aliceContactId, "x".toByteArray()) { _, _, _ -> null }
+            fail("cancellation was swallowed")
+        } catch (_: CancellationException) {
+        }
+        assertEquals("the frame is still queued", 1, aliceDb.pendingOutboundFrameDao().getByContact(pair.aliceContactId).size)
     }
 
     /**

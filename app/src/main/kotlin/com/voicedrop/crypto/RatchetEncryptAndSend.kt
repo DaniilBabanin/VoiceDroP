@@ -1,10 +1,8 @@
 package com.voicedrop.crypto
 
-import com.voicedrop.network.FrameCodec
 import com.voicedrop.storage.AppDatabase
 import com.voicedrop.storage.MessageEntity
-import com.voicedrop.storage.PendingOutboundFrameEntity
-import com.voicedrop.util.bytesToHex
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -20,29 +18,26 @@ import java.util.concurrent.Callable
  *
  *   1. Acquire per-contact [ContactMutexRegistry] mutex.
  *   2. On [Dispatchers.IO], inside a Room `runInTransaction`:
- *        load contact -> check `expecting_ack` -> load ratchet state
- *        -> advance send chain -> persist new state -> seal frame -> wrap+HMAC
- *        -> INSERT pending_outbound_frames -> INSERT messages.
- *   3. AFTER commit (still under mutex): transmit. If the transmit fails the
- *      committed row is already in the outbox and will be replayed by [dr11].
+ *        [RatchetSealer.enqueueInsideTxn] -> INSERT messages.
+ *   3. AFTER commit and AFTER releasing the mutex: `transmit`. The frame is
+ *      already in the outbox, which owns every further try.
  *
- * The mutex spans (2) AND (3) so a concurrent decrypt cannot observe a
- * half-applied state, AND so two encrypts cannot race to derive `mk` for the
- * same `n` and AEAD-reuse the zero nonce ([dr7] §8.3).
+ * The mutex spans (2) so a concurrent decrypt cannot observe a half-applied state,
+ * AND so two encrypts cannot race to derive `mk` for the same `n` and AEAD-reuse
+ * the zero nonce ([dr7] §8.3). It does not span (3): a slow connection would
+ * otherwise keep us from receiving from the same contact.
  */
 class RatchetEncryptAndSend(
     private val db: AppDatabase,
-    private val wrapMac: WrapMac,
+    wrapMac: WrapMac,
     /** SHA-256(ownIdentityPub) — 32 bytes. See [Bootstrap.fingerprintBytes]. */
-    private val ownFingerprint32: ByteArray,
+    ownFingerprint32: ByteArray,
+    /** Called once the frame is queued. The app wakes its outbox here. */
     private val transmit: suspend (contactId: String, frameBytes: ByteArray) -> Unit,
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val newUuid: () -> ByteArray = ::defaultUuidBytes
 ) {
-
-    init {
-        require(ownFingerprint32.size == 32) { "ownFingerprint32 must be 32 bytes" }
-    }
+    private val sealer = RatchetSealer(db, wrapMac, ownFingerprint32)
 
     /**
      * Encrypts [plaintext] for [contactId], persists the new ratchet state +
@@ -69,147 +64,25 @@ class RatchetEncryptAndSend(
         contactId: String,
         plaintext: ByteArray,
         buildMessage: (frameUuidHex: String, frameUuidBytes: ByteArray, now: Long) -> MessageEntity?
-    ): SentFrame = ContactMutexRegistry.forContact(contactId).withLock {
-        val frame = withContext(Dispatchers.IO) {
-            db.runInTransaction(Callable { commitInsideTxn(contactId, plaintext, buildMessage) })
-        }
-        runCatching { transmit(contactId, frame.wireBytes) }
-            .onFailure { /* outbox replay (dr11) owns retries; swallow here */ }
-        frame
-    }
-
-    private fun commitInsideTxn(
-        contactId: String,
-        plaintext: ByteArray,
-        buildMessage: (String, ByteArray, Long) -> MessageEntity?
     ): SentFrame {
-        // Room's @Dao suspend methods can't be called from a sync `runInTransaction`
-        // block; use blocking equivalents (or @Query directly) here.
-        val contact = db.openHelper.writableDatabase
-            .query("SELECT * FROM contacts WHERE id = ?", arrayOf(contactId))
-            .use { c ->
-                if (!c.moveToFirst()) throw IllegalStateException("contact $contactId not found")
-                loadContactFromCursor(c)
+        val frame = ContactMutexRegistry.forContact(contactId).withLock {
+            withContext(Dispatchers.IO) {
+                db.runInTransaction(Callable {
+                    val now = clock()
+                    val queued = sealer.enqueueInsideTxn(contactId, plaintext, newUuid(), now)
+                    buildMessage(queued.frameUuidHex, queued.frameUuid, now)?.let(db.messageDao()::insertBlocking)
+                    queued
+                })
             }
-
-        if (contact.expecting_ack != 0) throw SessionResetInProgress(contactId)
-
-        val state = RatchetStatePersistence.loadRatchetState(contact, wrapMac)
-        val sendResult: Ratchet.SendResult
+        }
         try {
-            sendResult = Ratchet.advanceSend(state)  // throws AwaitingFirstReceive if DHr null
-        } catch (t: Throwable) {
-            state.zeroize()
-            throw t
+            transmit(contactId, frame.wireBytes)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // The outbox has the frame and tries again.
         }
-
-        val updatedContact = RatchetStatePersistence.saveRatchetState(contact, state, wrapMac)
-        // Hand-rolled UPDATE on the same SupportSQLiteDatabase keeps everything in
-        // the active transaction; avoids the suspend-only ContactDao.upsert.
-        upsertContactBlocking(updatedContact)
-
-        val frameUuid = newUuid()
-        require(frameUuid.size == 16) { "newUuid() must return 16 bytes" }
-        val now = clock()
-        val peerFp = Bootstrap.fingerprintBytes(
-            android.util.Base64.decode(contact.publicKeyBase64, android.util.Base64.NO_WRAP)
-        )
-
-        val wireBytes = try {
-            FrameCodec.encode(
-                kind = FrameCodec.FRAME_KIND_DATA,
-                senderFp = ownFingerprint32,
-                recipFp = peerFp,
-                dhPub = sendResult.dhPub,
-                pn = sendResult.pn,
-                n = sendResult.n,
-                uuid = frameUuid,
-                timestampMs = now,
-                key = sendResult.mk,
-                plaintext = plaintext
-            )
-        } finally {
-            sendResult.mk.fill(0)
-        }
-        // Thrown before anything is saved for good: the transaction rolls back.
-        if (wireBytes.size > MAX_FRAME_BYTES) throw FrameTooLarge(wireBytes.size)
-
-        val (wrappedFrame, frameHmac) = wrapMac.wrapAndMac(
-            "pending_outbound_frames.wrapped_frame", frameUuid, wireBytes
-        )
-        db.pendingOutboundFrameDao().insertBlocking(
-            PendingOutboundFrameEntity(
-                uuid = frameUuid,
-                contact_id = contactId,
-                frame_kind = PendingOutboundFrameEntity.FRAME_KIND_DATA,
-                wrapped_frame = wrappedFrame,
-                frame_hmac = frameHmac,
-                created_at = now,
-                session_epoch = contact.reset_epoch,
-                payload_kind = MessagePayload.kindOf(plaintext),
-                target_uuid = MessagePayload.targetOf(plaintext)
-            )
-        )
-
-        val frameUuidHex = bytesToHex(frameUuid)
-        val message = buildMessage(frameUuidHex, frameUuid, now)
-        if (message != null) db.messageDao().insertBlocking(message)
-
-        // State is now committed-on-commit. Caller transmits after the txn returns.
-        return SentFrame(
-            frameUuid = frameUuid,
-            frameUuidHex = frameUuidHex,
-            wireBytes = wireBytes,
-            dhPub = sendResult.dhPub,
-            pn = sendResult.pn,
-            n = sendResult.n
-        )
-    }
-
-    // --- Blocking DB helpers ---
-    //
-    // Room's suspend DAO methods detach from the active transaction (they post
-    // back to a coroutine context), so we drop down to SupportSQLiteDatabase to
-    // stay inside `runInTransaction`. Same connection, same txn.
-
-    private fun upsertContactBlocking(c: com.voicedrop.storage.ContactEntity) {
-        val raw = db.openHelper.writableDatabase
-        val vals = android.content.ContentValues().apply {
-            put("id", c.id); put("name", c.name); put("publicKeyBase64", c.publicKeyBase64)
-            put("addedAt", c.addedAt); put("autoDeleteAfterMs", c.autoDeleteAfterMs)
-            put("pending_repair", c.pending_repair)
-            put("dhs_priv_wrapped", c.dhs_priv_wrapped); put("dhs_priv_hmac", c.dhs_priv_hmac)
-            put("dhs_pub", c.dhs_pub); put("dhr_pub", c.dhr_pub)
-            put("rk_wrapped", c.rk_wrapped); put("rk_hmac", c.rk_hmac)
-            put("cks_wrapped", c.cks_wrapped); put("cks_hmac", c.cks_hmac)
-            put("ckr_wrapped", c.ckr_wrapped); put("ckr_hmac", c.ckr_hmac)
-            put("ns", c.ns); put("nr", c.nr); put("pn", c.pn)
-            put("reset_epoch", c.reset_epoch); put("reset_nonce", c.reset_nonce)
-            put("expecting_ack", c.expecting_ack)
-            put("auto_reset_window_start", c.auto_reset_window_start)
-            put("auto_reset_count_24h", c.auto_reset_count_24h)
-            put("last_auto_reset_at", c.last_auto_reset_at)
-            put("inbound_reset_window_start", c.inbound_reset_window_start)
-            put("inbound_reset_count_24h", c.inbound_reset_count_24h)
-            put("budget_exhausted_until", c.budget_exhausted_until)
-            put("consecutive_aead_failures", c.consecutive_aead_failures)
-            put("consecutive_aead_failures_window_start", c.consecutive_aead_failures_window_start)
-            put("soft_prompt_dismissed_until", c.soft_prompt_dismissed_until)
-        }
-        // UPDATE not INSERT-OR-REPLACE: SQLite's CONFLICT_REPLACE strategy is
-        // DELETE-then-INSERT, which cascades through ForeignKey.CASCADE on
-        // `pending_outbound_frames`, `messages`, and `skipped_message_keys` —
-        // wiping out the rows this same transaction just inserted. Contact is
-        // guaranteed to exist at this point (loadContactBlocking would have
-        // thrown otherwise).
-        val rows = raw.update(
-            "contacts",
-            android.database.sqlite.SQLiteDatabase.CONFLICT_ABORT,
-            vals,
-            "id = ?",
-            arrayOf<Any>(c.id)
-        )
-        check(rows == 1) { "expected exactly one contact row updated, got $rows for id=${c.id}" }
+        return frame
     }
 
     companion object {

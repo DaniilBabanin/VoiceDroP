@@ -45,6 +45,12 @@ interface PendingOutboundFrameDao {
     @Query("UPDATE pending_outbound_frames SET attempts = attempts + 1 WHERE uuid = :uuid")
     fun incrementAttemptsBlocking(uuid: ByteArray): Int
 
+    @Query(
+        "UPDATE pending_outbound_frames SET wrapped_frame = :wrappedFrame, frame_hmac = :frameHmac, " +
+            "session_epoch = :sessionEpoch WHERE uuid = :uuid"
+    )
+    fun replaceFrameBlocking(uuid: ByteArray, wrappedFrame: ByteArray, frameHmac: ByteArray, sessionEpoch: Int): Int
+
     @Query("SELECT * FROM pending_outbound_frames WHERE uuid = :uuid LIMIT 1")
     suspend fun getByUuid(uuid: ByteArray): PendingOutboundFrameEntity?
 

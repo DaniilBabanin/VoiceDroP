@@ -8,6 +8,9 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface ContactDao {
+    @Query("SELECT * FROM contacts WHERE id = :id")
+    fun getByIdBlocking(id: String): ContactEntity?
+
     @Upsert
     suspend fun upsert(contact: ContactEntity)
 
