@@ -133,6 +133,21 @@ class SessionResetTwoPhonesTest {
         assertBothCanSend(initiator, responder)
     }
 
+    /** The initiator never got the reply, so it can only ask with the prekey from before both resets. */
+    @Test
+    fun `the accepting side can still open an old prekey's request after asking itself`() =
+        forEachInitiator { initiator, responder ->
+            initiator.startReset()
+            initiator.flush { responder.receive(it); true }
+            responder.flush { true }
+            responder.startReset()
+            // The initiator's session is damaged twice, so it gets ahead of the responder.
+            repeat(2) { initiator.resetReceive.manualResetInitiate(initiator.peerId, forceNewEpoch = true) }
+            sync(initiator, responder)
+            assertEquals(3 to 3, initiator.contact().reset_epoch to responder.contact().reset_epoch)
+            assertBothCanSend(initiator, responder)
+        }
+
     /** Its reply still waits for confirmation, so it has a previous prekey already when it asks. */
     @Test
     fun `one previous prekey is left when the accepting side asks for the next reset`() =
