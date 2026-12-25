@@ -4,6 +4,7 @@ import android.util.Log
 import com.voicedrop.crypto.WrapMac
 import com.voicedrop.crypto.WrapHmacMismatch
 import com.voicedrop.storage.AppDatabase
+import com.voicedrop.storage.OutboxRowHeader
 import com.voicedrop.storage.PendingOutboundFrameEntity
 import com.voicedrop.util.bytesToHex
 import kotlinx.coroutines.Dispatchers
@@ -67,7 +68,7 @@ class PendingOutboxReplay(
      * Idempotent and safe to call concurrently — [replayMutex] serializes runs.
      */
     suspend fun replayAll() = replayMutex.withLock {
-        val rows = withContext(Dispatchers.IO) { db.pendingOutboundFrameDao().getAllBlocking() }
+        val rows = withContext(Dispatchers.IO) { db.pendingOutboundFrameDao().getAllHeadersBlocking() }
         for (row in rows) {
             try {
                 replayOne(row)
@@ -80,7 +81,7 @@ class PendingOutboxReplay(
         }
     }
 
-    private suspend fun replayOne(row: PendingOutboundFrameEntity) {
+    private suspend fun replayOne(row: OutboxRowHeader) {
         // §3.2 invariant: do NOT re-derive K_reset on the retransmit path. The wrapped
         // frame bytes were keyed under prekeySS at enqueue time; the active prekey may
         // have rotated since. Re-derivation would silently key the replay under the
@@ -93,10 +94,12 @@ class PendingOutboxReplay(
 
         val frame = try {
             withContext(Dispatchers.IO) {
+                val wrappedFrame = db.pendingOutboundFrameDao().readWrappedFrameBlocking(row)
+                    ?: return@withContext null
                 wrapMac.unwrapAndVerify(
-                    "pending_outbound_frames.wrapped_frame", row.uuid, row.wrapped_frame, row.frame_hmac
+                    "pending_outbound_frames.wrapped_frame", row.uuid, wrappedFrame, row.frame_hmac
                 )
-            }
+            } ?: return
         } catch (e: WrapHmacMismatch) {
             // Tamper on the outbox column — drop the row, emit a wrap event. The
             // separate `wrap.hmac_mismatch` event ([dr2]) covers the contact-row
@@ -133,7 +136,7 @@ class PendingOutboxReplay(
         }
     }
 
-    private fun hasGivenUp(row: PendingOutboundFrameEntity, now: Long): Boolean {
+    private fun hasGivenUp(row: OutboxRowHeader, now: Long): Boolean {
         val ageMs = now - row.created_at
         return when (row.frame_kind) {
             PendingOutboundFrameEntity.FRAME_KIND_DATA ->
@@ -146,7 +149,7 @@ class PendingOutboxReplay(
         }
     }
 
-    private suspend fun handleGiveUp(row: PendingOutboundFrameEntity, now: Long) {
+    private suspend fun handleGiveUp(row: OutboxRowHeader, now: Long) {
         val uuidHex = bytesToHex(row.uuid)
         withContext(Dispatchers.IO) {
             db.runInTransaction(java.util.concurrent.Callable {

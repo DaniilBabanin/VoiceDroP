@@ -52,9 +52,34 @@ interface PendingOutboundFrameDao {
     @Query("SELECT * FROM pending_outbound_frames ORDER BY created_at ASC")
     suspend fun getAll(): List<PendingOutboundFrameEntity>
 
-    /** Blocking variant for the DR11 replay loop — read inside `runInTransaction`. */
-    @Query("SELECT * FROM pending_outbound_frames ORDER BY created_at ASC")
-    fun getAllBlocking(): List<PendingOutboundFrameEntity>
+    /**
+     * Every row in send order, without its frame. A frame can be larger than
+     * Android's 2 MB cursor window, so selecting it here would throw and take the
+     * whole list down. Read it with [readWrappedFrameBlocking].
+     */
+    @Query(
+        "SELECT uuid, contact_id, frame_kind, frame_hmac, created_at, attempts, " +
+            "LENGTH(wrapped_frame) AS wrapped_frame_size " +
+            "FROM pending_outbound_frames ORDER BY created_at ASC"
+    )
+    fun getAllHeadersBlocking(): List<OutboxRowHeader>
+
+    /** [offset] is 1-based, as in SQL. */
+    @Query("SELECT SUBSTR(wrapped_frame, :offset, :length) FROM pending_outbound_frames WHERE uuid = :uuid")
+    fun readWrappedFrameChunkBlocking(uuid: ByteArray, offset: Int, length: Int): ByteArray?
+
+    /** The wrapped frame of [row], or null when the row was deleted in the meantime. */
+    fun readWrappedFrameBlocking(row: OutboxRowHeader): ByteArray? {
+        val frame = ByteArray(row.wrapped_frame_size)
+        var position = 0
+        while (position < frame.size) {
+            val chunk = readWrappedFrameChunkBlocking(row.uuid, position + 1, FRAME_CHUNK_BYTES)
+            if (chunk == null || chunk.isEmpty()) return null
+            chunk.copyInto(frame, position)
+            position += chunk.size
+        }
+        return frame
+    }
 
     @Query("SELECT COUNT(*) FROM pending_outbound_frames WHERE contact_id = :contactId")
     suspend fun countForContact(contactId: String): Int
@@ -81,4 +106,20 @@ interface PendingOutboundFrameDao {
             "AND frame_kind = ${PendingOutboundFrameEntity.FRAME_KIND_RECEIPT}"
     )
     fun countPendingReceiptsForContactBlocking(contactId: String): Int
+
+    private companion object {
+        /** Well below the 2 MB cursor window. */
+        const val FRAME_CHUNK_BYTES = 512 * 1024
+    }
 }
+
+/** An outbox row without its frame. See [PendingOutboundFrameDao.getAllHeadersBlocking]. */
+class OutboxRowHeader(
+    val uuid: ByteArray,
+    val contact_id: String,
+    val frame_kind: Int,
+    val frame_hmac: ByteArray,
+    val created_at: Long,
+    val attempts: Int,
+    val wrapped_frame_size: Int
+)
