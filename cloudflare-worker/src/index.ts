@@ -265,7 +265,7 @@ export class SignalingRoom implements DurableObject {
         // This page is the whole mailbox, so its length is the true count. Repairs a
         // counter left wrong by a rollback to a Worker version that deletes without counting.
         if (cursor === null && !next && (await this.pendingCount(recipientFp)) !== ids.length) {
-          await this.state.storage.put(this.countKey(recipientFp), ids.length);
+          await this.storePendingCount(recipientFp, ids.length);
         }
         return new Response(JSON.stringify({ frames, ids, ...(next ? { next } : {}) }), { status: 200 });
       } catch (e) {
@@ -547,15 +547,22 @@ export class SignalingRoom implements DurableObject {
       count++;
       after = item[0];
     }
-    await this.state.storage.put(key, count);
+    await this.storePendingCount(recipientFp, count);
     return count;
+  }
+
+  /** Zero is stored as no entry: the key names the recipient, and the relay must keep
+   *  nothing about them once their frames are gone (PRIVACY.md, retention). */
+  private async storePendingCount(recipientFp: string, count: number): Promise<void> {
+    if (count > 0) await this.state.storage.put(this.countKey(recipientFp), count);
+    else await this.state.storage.delete(this.countKey(recipientFp));
   }
 
   /** Callers that are about to delete entries must call [pendingCount] first, so its
    *  fallback (if any) sees them still present instead of already gone. */
   private async adjustPendingCount(recipientFp: string, delta: number): Promise<number> {
     const next = Math.max(0, (await this.pendingCount(recipientFp)) + delta);
-    await this.state.storage.put(this.countKey(recipientFp), next);
+    await this.storePendingCount(recipientFp, next);
     return next;
   }
 

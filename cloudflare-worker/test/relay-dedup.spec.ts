@@ -172,6 +172,23 @@ describe('a new app that keeps one frame on purpose comes to rest', () => {
 });
 
 describe('pending count stays accurate without loading frame content', () => {
+  it('leaves nothing about the recipient behind once every frame is collected or expired', async () => {
+    const relayKeys = (room: TestRoom) => room.withStorage(async (storage) =>
+      [...(await storage.list()).keys()].filter((key) => key.includes(room.recipientFp)));
+
+    const collected = new TestRoom();
+    await collected.upload(bytes(1));
+    await collected.ack((await collected.pull()).ids);
+    expect(await relayKeys(collected)).toEqual([]);
+    await collected.pull(); // looking at an empty mailbox stores nothing either
+    expect(await relayKeys(collected)).toEqual([]);
+
+    const expired = new TestRoom();
+    await expired.withStorage((storage) => storage.put(`relay:${expired.recipientFp}:01d`, { d: 'AA==', t: 0 }));
+    await expired.runSweep();
+    expect(await relayKeys(expired)).toEqual([]);
+  });
+
   it('a full pull repairs a count that an older Worker version left too high', async () => {
     const room = new TestRoom();
     await room.withStorage((storage) => storage.put(`relay_count:${room.recipientFp}`, PENDING_CAP));
@@ -453,7 +470,7 @@ describe('a single /ack can name more frames than storage.delete() accepts at on
         transactionCalls++;
         const realDelete = storage.delete.bind(storage);
         const deleteSpy = vi.spyOn(storage, 'delete').mockImplementation((keys: unknown) => {
-          deleteCallSizes.push((keys as string[]).length);
+          if (Array.isArray(keys)) deleteCallSizes.push(keys.length); // not the counter's own key
           return (realDelete as (k: unknown) => unknown)(keys);
         });
         return realTransaction(closure as never).finally(() => deleteSpy.mockRestore());
