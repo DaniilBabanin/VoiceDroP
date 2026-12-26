@@ -1,6 +1,7 @@
+import com.android.build.api.variant.HostTestBuilder
+
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.android)
     alias(libs.plugins.ksp)
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.room)
@@ -9,7 +10,7 @@ plugins {
 
 android {
     namespace = "com.voicedrop"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "com.voicedrop"
@@ -55,6 +56,14 @@ android {
     // So that JVM tests can open a real screen.
     testOptions {
         unitTests.isIncludeAndroidResources = true
+    }
+}
+
+// AGP 9 creates unit test tasks for the debug build type only. release.yml runs
+// testReleaseUnitTest before it publishes, so keep them for release as well.
+androidComponents {
+    beforeVariants(selector().withBuildType("release")) { variantBuilder ->
+        variantBuilder.hostTests[HostTestBuilder.UNIT_TEST_TYPE]?.enable = true
     }
 }
 

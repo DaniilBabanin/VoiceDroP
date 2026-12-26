@@ -26,12 +26,12 @@ jobs:
           distribution: 'temurin'
           cache: gradle
 
-      - name: Accept Android SDK licenses and install SDK 36
+      - name: Accept Android SDK licenses and install SDK 37
         run: |
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null 2>&1 || true
           $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager \
-            "platforms;android-36" \
-            "build-tools;35.0.0" > /dev/null 2>&1
+            "platforms;android-37.0" \
+            "build-tools;36.0.0" > /dev/null 2>&1
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
@@ -125,12 +125,12 @@ jobs:
           distribution: 'temurin'
           cache: gradle
 
-      - name: Accept Android SDK licenses and install SDK 36
+      - name: Accept Android SDK licenses and install SDK 37
         run: |
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null 2>&1 || true
           $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager \
-            "platforms;android-36" \
-            "build-tools;35.0.0" > /dev/null 2>&1
+            "platforms;android-37.0" \
+            "build-tools;36.0.0" > /dev/null 2>&1
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
