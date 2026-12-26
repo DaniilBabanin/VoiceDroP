@@ -6,12 +6,14 @@ import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.Insert
+import androidx.room.OnConflictStrategy
 import androidx.room.Query
 
 /**
  * One row per DATA or RECEIPT frame that was opened, written in the receive
  * transaction. It recognizes a repeated frame even when no message row exists:
- * HELLO, PLAYED and DELETE never have one, and a voice message can be deleted.
+ * HELLO, PLAYED and DELETE never have one, and a voice message can be deleted, even
+ * before it arrives.
  *
  * Must outlive every way a frame can arrive again, see [RETENTION_MS].
  */
@@ -49,6 +51,10 @@ interface ReceivedFrameDao {
 
     @Insert
     fun insert(row: ReceivedFrameEntity)
+
+    /** For a message that was deleted before it arrived, see [com.voicedrop.network.MessageDeletion]. */
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    fun insertIfAbsent(row: ReceivedFrameEntity)
 
     @Query("SELECT * FROM received_frames WHERE contact_id = :contactId AND frame_uuid = :frameUuid")
     fun find(contactId: String, frameUuid: ByteArray): ReceivedFrameEntity?

@@ -107,8 +107,18 @@ interface MessageDao {
     @Query("SELECT COUNT(*) FROM messages WHERE encryptedFilePath = :path")
     suspend fun countByEncryptedFilePath(path: String): Int
 
+    /** Restricted to [contactId]: a contact may only name messages of their own conversation. */
+    @Query("SELECT * FROM messages WHERE contactId = :contactId AND uuid IN (:messageIds)")
+    fun findInConversationBlocking(contactId: String, messageIds: List<String>): List<MessageEntity>
+
+    @Query("SELECT COUNT(*) FROM messages WHERE encryptedFilePath = :path")
+    fun countByEncryptedFilePathBlocking(path: String): Int
+
     @Query("DELETE FROM messages WHERE uuid = :uuid")
     suspend fun deleteByUuid(uuid: String): Int
+
+    @Query("DELETE FROM messages WHERE uuid = :uuid")
+    fun deleteByUuidBlocking(uuid: String): Int
 
     /**
      * Deletes [uuid] and, in the same transaction, counts what is left at [path] — so

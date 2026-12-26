@@ -9,6 +9,7 @@ import android.view.MenuItem
 import android.view.View
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.PopupMenu
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.LinearLayoutManager
@@ -23,6 +24,8 @@ import com.voicedrop.crypto.AeadFailureSoftPrompt
 import com.voicedrop.crypto.Bootstrap
 import com.voicedrop.crypto.KeyManager
 import com.voicedrop.crypto.ResetReceive
+import com.voicedrop.network.MessageDeletion
+import com.voicedrop.notification.NotificationHelper
 import com.voicedrop.service.PermissionActivity
 import com.voicedrop.service.ServiceState
 import com.voicedrop.service.VoiceDropService
@@ -87,20 +90,7 @@ class MessageHistoryActivity : AppCompatActivity() {
         toolbar.setNavigationOnClickListener { finish() }
 
         adapter = MessageAdapter(
-            onShareRequest = { message ->
-                scope.launch {
-                    val file = VoiceMessageShare.prepare(this@MessageHistoryActivity, message.uuid)
-                    if (file == null) {
-                        Toast.makeText(
-                            this@MessageHistoryActivity,
-                            R.string.share_unavailable,
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    } else {
-                        VoiceMessageShare.share(this@MessageHistoryActivity, file)
-                    }
-                }
-            },
+            onMenuRequest = ::showMessageMenu,
             onRetryRequest = { message ->
                 scope.launch {
                     val queued = withContext(Dispatchers.IO) {
@@ -146,11 +136,13 @@ class MessageHistoryActivity : AppCompatActivity() {
                 } else {
                     emptyState.visibility = View.GONE
                     recyclerView.visibility = View.VISIBLE
+                    // After a deletion the user stays where they are.
+                    val isShorter = messages.size < adapter.itemCount
                     adapter.submitList(messages) {
                         // Layout has settled — visible positions are now real.
                         scanVisibleForPeakBackfill(layoutManager)
                     }
-                    recyclerView.scrollToPosition(messages.size - 1)
+                    if (!isShorter) recyclerView.scrollToPosition(messages.size - 1)
                 }
             }
         }
@@ -498,6 +490,49 @@ class MessageHistoryActivity : AppCompatActivity() {
             Toast.makeText(this@MessageHistoryActivity, msg, Toast.LENGTH_LONG).show()
             // Kick the outbox to send the RESET frame immediately.
             startForegroundService(VoiceDropService.flushOutboxIntent(this@MessageHistoryActivity))
+        }
+    }
+
+    private fun showMessageMenu(anchor: View, message: MessageEntity, canShare: Boolean) {
+        PopupMenu(this, anchor).apply {
+            if (canShare) menu.add(R.string.message_menu_share).setOnMenuItemClickListener { share(message); true }
+            menu.add(R.string.message_menu_delete).setOnMenuItemClickListener { showDeleteConfirm(message); true }
+        }.show()
+    }
+
+    private fun share(message: MessageEntity) {
+        scope.launch {
+            val file = VoiceMessageShare.prepare(this@MessageHistoryActivity, message.uuid)
+            if (file == null) {
+                Toast.makeText(
+                    this@MessageHistoryActivity,
+                    R.string.share_unavailable,
+                    Toast.LENGTH_SHORT
+                ).show()
+            } else {
+                VoiceMessageShare.share(this@MessageHistoryActivity, file)
+            }
+        }
+    }
+
+    private fun showDeleteConfirm(message: MessageEntity) {
+        AlertDialog.Builder(this)
+            .setTitle(R.string.delete_message_title)
+            .setMessage(R.string.delete_message_description)
+            .setPositiveButton(R.string.delete) { _, _ -> deleteOnBothPhones(message) }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun deleteOnBothPhones(message: MessageEntity) {
+        scope.launch {
+            if (ServiceState.playingUuid.value == message.uuid) {
+                startForegroundService(VoiceDropService.stopPlayIntent(this@MessageHistoryActivity))
+            }
+            NotificationHelper(this@MessageHistoryActivity).cancelNotification(message.uuid.hashCode())
+            if (MessageDeletion.deleteOnBothPhones(AppDatabase.getInstance(this@MessageHistoryActivity), message.uuid)) {
+                startForegroundService(VoiceDropService.flushOutboxIntent(this@MessageHistoryActivity))
+            }
         }
     }
 

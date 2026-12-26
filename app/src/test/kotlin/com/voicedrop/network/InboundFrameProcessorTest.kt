@@ -129,48 +129,6 @@ class InboundFrameProcessorTest {
     }
 
     @Test
-    fun `a retraction removes the sender's own message and audio, nothing else`() = runBlocking {
-        val frame = alice.send(TestPhone.voice())
-        bob.receive(frame)
-        val received = bob.messages().single()
-        val ownFrame = bob.send(TestPhone.voice("mine"))
-
-        alice.send(MessagePayload.encodeDelete(UUID.fromString(MessageIds.inbound(frameUuid(ownFrame)))))
-            .let { bob.receive(it) }
-        assertEquals("a peer cannot retract our message", 2, bob.messages().size)
-
-        bob.receive(alice.send(MessagePayload.encodeDelete(UUID.fromString(received.uuid))))
-        assertEquals(MessageEntity.DIRECTION_OUTBOUND, bob.messages().single().direction)
-        assertTrue(!File(received.encryptedFilePath!!).exists())
-    }
-
-    /**
-     * NotificationActionReceiver.ACTION_DELETE only exists on a notification for an
-     * incoming message, and sends a DELETE keyed by the RECIPIENT's own inbound-row id
-     * to the ORIGINAL SENDER. [InboundFrameProcessor] only ever retracts an INBOUND row
-     * (a message the requester themselves sent — see the test above), so on the
-     * sender's phone the target is an OUTBOUND row and this never matches: the
-     * notification's delete is "delete for me" only, confirmed here rather than
-     * assumed. Keep this test — it documents the guard the UI label depends on.
-     */
-    @Test
-    fun `a recipient's local delete cannot touch the sender's own copy or file`() = runBlocking {
-        // Bob (higher fingerprint) can't send first; warm the channel the other way.
-        bob.receive(alice.send(TestPhone.voice("warmup")))
-        val frame = bob.send(TestPhone.voice())
-        alice.receive(frame)
-        val aliceInbound = alice.messages().single { it.direction == MessageEntity.DIRECTION_INBOUND }
-        val bobOutboundBefore = bob.messages().single { it.direction == MessageEntity.DIRECTION_OUTBOUND }
-
-        bob.receive(alice.send(MessagePayload.encodeDelete(UUID.fromString(aliceInbound.uuid))))
-
-        assertEquals("Bob's own sent row survives", 2, bob.messages().size)
-        val bobOutboundAfter = bob.messages().single { it.direction == MessageEntity.DIRECTION_OUTBOUND }
-        assertEquals(bobOutboundBefore.uuid, bobOutboundAfter.uuid)
-        assertTrue(File(bobOutboundAfter.encryptedFilePath!!).exists())
-    }
-
-    @Test
     fun `storage that fails keeps the frame and a later try saves it`() = runBlocking {
         val frame = alice.send(TestPhone.voice())
         bob.messagesDir.deleteRecursively()

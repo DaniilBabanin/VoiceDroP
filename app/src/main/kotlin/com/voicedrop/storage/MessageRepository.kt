@@ -68,8 +68,9 @@ class MessageRepository(
      *
      * Deletion removes the row outright — there is no soft-deleted, tombstone
      * state; the received-frame ledger already makes a late repeat of a
-     * retracted or expired frame harmless on its own. This is the one path
-     * both timed (AutoDeleteWorker) and notification deletion use, so a
+     * retracted or expired frame harmless on its own. Used by timed
+     * deletion (AutoDeleteWorker) and by deleting a contact; a deletion by the
+     * user goes through [com.voicedrop.network.MessageDeletion]. A
      * message deleted twice at once — the same row from two callers, or two
      * rows that share a file — never double-wipes or leaves an orphaned blob;
      * see [MessageDao.deleteAndCountRemaining].

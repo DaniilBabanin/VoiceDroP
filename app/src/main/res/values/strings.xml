@@ -45,9 +45,13 @@
     <string name="delete_contact_title">Delete contact</string>
     <string name="delete_contact_message">Delete \"%1$s\"? This removes the conversation from this device only — nothing is deleted on %1$s\'s device.</string>
     <string name="delete">Delete</string>
-    <string name="notification_action_delete">🗑 Delete for me</string>
+    <string name="notification_action_delete">🗑 Delete for both</string>
     <string name="message_status_failed_description">Failed to send</string>
     <string name="message_status_too_large_description">Too large to send</string>
+    <string name="message_menu_share">Share</string>
+    <string name="message_menu_delete">Delete on both phones</string>
+    <string name="delete_message_title">Delete message?</string>
+    <string name="delete_message_description">The message is removed from your phone, and from the other person\'s phone the next time it connects. A copy they shared elsewhere stays.</string>
     <string name="action_retry_send">Retry sending</string>
     <string name="auto_delete">Auto-delete messages</string>
     <string name="auto_delete_none">None</string>

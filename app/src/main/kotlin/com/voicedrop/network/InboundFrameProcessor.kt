@@ -121,9 +121,10 @@ class InboundFrameProcessor(
         lastTry: Boolean
     ): FrameOutcome {
         val fp = contact.id.take(8)
+        var deleted: MessageDeletion.Deleted? = null
         val result = try {
             ratchetReceiver.receive(contact.id, frame, countFailure = lastTry) { plaintext, _, frameUuid, timestampMs ->
-                applyPayloadInsideTxn(plaintext, frameUuid, timestampMs, contact, transport)
+                applyPayloadInsideTxn(plaintext, frameUuid, timestampMs, contact, transport, onDeleted = { deleted = it })
             }
         } catch (e: RatchetCryptoFailure) {
             // The counter bump (dr8 §8.2) feeds the soft-prompt banner (dr14).
@@ -150,7 +151,7 @@ class InboundFrameProcessor(
         // Committed. From here on nothing may turn the outcome into a retry.
         if (result is RatchetDecryptAndPersist.Result.Delivered) {
             try {
-                finishDelivery(result, contact)
+                finishDelivery(result, contact, deleted)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -161,7 +162,7 @@ class InboundFrameProcessor(
     }
 
     /**
-     * Runs inside the ratchet receive transaction: the message row, a retraction and a
+     * Runs inside the ratchet receive transaction: the message row, a deletion and a
      * PLAYED mark commit together with the session state, the ledger and our RECEIPT.
      * Returns the message to save, if any. Files other than the new recording and
      * notifications wait for [finishDelivery].
@@ -171,7 +172,8 @@ class InboundFrameProcessor(
         frameUuid: ByteArray,
         wireTimestampMs: Long,
         contact: ContactEntity,
-        transport: TransportType
+        transport: TransportType,
+        onDeleted: (MessageDeletion.Deleted) -> Unit
     ): MessageEntity? {
         val fp = contact.id.take(8)
         val parsed = try {
@@ -188,15 +190,10 @@ class InboundFrameProcessor(
             is MessagePayload.Parsed.Hello ->
                 Log.i(TAG, "HELLO from $fp — RECEIPT will clear sender's outbox")
             is MessagePayload.Parsed.Delete -> {
-                // contactId + INBOUND guards: a peer may only retract messages THEY sent
-                // to us — never our outbound rows, never other contacts'.
-                val targetId = parsed.targetUuid.toString()
-                val deleted = db.openHelper.writableDatabase.delete(
-                    "messages",
-                    "uuid = ? AND contactId = ? AND direction = ${MessageEntity.DIRECTION_INBOUND}",
-                    arrayOf(targetId, contact.id)
-                )
-                Log.i(TAG, "DELETE from $fp target=${targetId.take(8)} rowsDeleted=$deleted")
+                val target = MessageIds.toBytes(parsed.targetUuid)
+                val deleted = MessageDeletion.applyRequestInsideTxn(db, contact.id, target, clock())
+                onDeleted(deleted)
+                Log.i(TAG, "DELETE from $fp target=${bytesToHex(target).take(8)} rowsDeleted=${deleted.messageIds.size}")
             }
             is MessagePayload.Parsed.Played ->
                 playedHandler.applyInsideTxn(contact.id, parsed.targetUuid)
@@ -248,30 +245,23 @@ class InboundFrameProcessor(
     }
 
     /** Effects outside the database, after the commit. */
-    private suspend fun finishDelivery(result: RatchetDecryptAndPersist.Result.Delivered, contact: ContactEntity) {
+    private suspend fun finishDelivery(
+        result: RatchetDecryptAndPersist.Result.Delivered,
+        contact: ContactEntity,
+        deleted: MessageDeletion.Deleted?
+    ) {
+        deleted?.unusedAudio?.forEach(MessageRepository::secureDelete)
+        deleted?.messageIds?.forEach { notifier.cancelNotification(it.hashCode()) }
         val parsed = try {
             MessagePayload.parse(result.plaintext)
         } catch (_: InvalidPayload) {
             return
         }
-        when (parsed) {
-            is MessagePayload.Parsed.Voice -> {
-                val messageId = MessageIds.inbound(result.frameUuid)
-                if (db.messageDao().getByUuid(messageId)?.contactId == contact.id) {
-                    notifier.notifyIncoming(contact, messageId, parsed.durationMs)
-                }
+        if (parsed is MessagePayload.Parsed.Voice) {
+            val messageId = MessageIds.inbound(result.frameUuid)
+            if (db.messageDao().getByUuid(messageId)?.contactId == contact.id) {
+                notifier.notifyIncoming(contact, messageId, parsed.durationMs)
             }
-            is MessagePayload.Parsed.Delete -> {
-                // Refcount before wiping, so audio still referenced by another row (or by
-                // a retraction that did not match) survives.
-                val targetId = parsed.targetUuid.toString()
-                val opusFile = File(messagesDir, "$targetId.opus")
-                if (opusFile.exists() && db.messageDao().countByEncryptedFilePath(opusFile.absolutePath) == 0) {
-                    MessageRepository.secureDelete(opusFile)
-                }
-                notifier.cancelNotification(targetId.hashCode())
-            }
-            else -> Unit
         }
     }
 

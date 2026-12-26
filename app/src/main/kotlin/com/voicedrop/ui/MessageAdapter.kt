@@ -25,7 +25,7 @@ import com.voicedrop.storage.TransportType
 import java.io.File
 
 class MessageAdapter(
-    private val onShareRequest: (MessageEntity) -> Unit = {},
+    private val onMenuRequest: (anchor: View, message: MessageEntity, canShare: Boolean) -> Unit = { _, _, _ -> },
     private val onRetryRequest: (MessageEntity) -> Unit = {}
 ) : ListAdapter<MessageEntity, MessageAdapter.ViewHolder>(DIFF_CALLBACK) {
 
@@ -82,7 +82,7 @@ class MessageAdapter(
     override fun onBindViewHolder(holder: ViewHolder, position: Int) {
         val item = getItem(position)
         val isPlaying = playingUuid == item.uuid
-        holder.bind(item, isPlaying, if (isPlaying) playingProgress else 0f, onShareRequest, onRetryRequest)
+        holder.bind(item, isPlaying, if (isPlaying) playingProgress else 0f, onMenuRequest, onRetryRequest)
     }
 
     class ViewHolder(view: View) : RecyclerView.ViewHolder(view) {
@@ -101,7 +101,7 @@ class MessageAdapter(
             message: MessageEntity,
             isPlaying: Boolean,
             progress: Float,
-            onShareRequest: (MessageEntity) -> Unit,
+            onMenuRequest: (anchor: View, message: MessageEntity, canShare: Boolean) -> Unit,
             onRetryRequest: (MessageEntity) -> Unit,
         ) {
             val ctx = itemView.context
@@ -162,7 +162,8 @@ class MessageAdapter(
             }
 
             card.setOnLongClickListener {
-                if (canPlay) { onShareRequest(message); true } else false
+                onMenuRequest(card, message, canPlay)
+                true
             }
 
             // Hidden on every row but a retryable one; set unconditionally so a
