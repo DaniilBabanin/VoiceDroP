@@ -165,12 +165,7 @@ class MessageHistoryActivity : AppCompatActivity() {
         val gestureDetector = RecordGestureDetector(
             view = fab,
             onStart = { startRecording() },
-            onStop = {
-                // Mirrors the legacy tap-stop path: in-chat FAB only stops if WE are
-                // the active-recording target. The "recording for someone else" snackbar
-                // remains in onRecordToggle; we still dispatch through it for that branch.
-                onRecordToggle(fab)
-            },
+            onStop = { stopRecording(fab) },
             onCancel = {
                 startForegroundService(VoiceDropService.recordCancelIntent(this))
                 slideTrack.visibility = View.GONE
@@ -298,37 +293,34 @@ class MessageHistoryActivity : AppCompatActivity() {
     }
 
     /**
-     * §B — FAB tap. Three states:
-     *   - IDLE: start recording for this contact (after a mic-permission check —
-     *     in practice always granted by the time the user reaches this screen,
-     *     but we still gate to match the widget's pattern and survive a revoke).
-     *   - RECORDING this contact: stop.
-     *   - RECORDING a different contact: refuse via Snackbar; the user is in the
-     *     wrong room for that "stop" tap.
+     * Stops the recording for this contact. Never starts one: the recording may have ended
+     * by itself at the length limit, and then the service has nothing to stop. It is asked
+     * even when [ServiceState] shows no recording, because ours may still be starting.
+     *
+     * A recording for a different contact goes on; the user is in the wrong room for that.
      */
-    private fun onRecordToggle(fab: FloatingActionButton) {
+    private fun stopRecording(fab: FloatingActionButton) {
         val state = ServiceState.recordingState.value
-        when {
-            state.state == ServiceState.State.IDLE -> startRecording()
-            state.state == ServiceState.State.RECORDING &&
-                state.activeContactIds.contains(contactId) -> {
-                startForegroundService(VoiceDropService.recordStopIntent(this))
-            }
-            state.state == ServiceState.State.RECORDING -> {
-                val otherId = state.activeContactIds.firstOrNull()
-                scope.launch {
-                    val otherName = otherId?.let { repository.getContact(it)?.name } ?: ""
-                    Snackbar.make(
-                        fab,
-                        getString(R.string.recording_other_contact, otherName),
-                        Snackbar.LENGTH_LONG
-                    ).show()
-                }
-            }
-            else -> { /* SENDING: ignore — short-lived */ }
+        val recordsSomeoneElse = state.state == ServiceState.State.RECORDING && contactId !in state.activeContactIds
+        if (!recordsSomeoneElse) {
+            startForegroundService(VoiceDropService.recordStopIntent(this))
+            return
+        }
+        val otherId = state.activeContactIds.firstOrNull()
+        scope.launch {
+            val otherName = otherId?.let { repository.getContact(it)?.name } ?: ""
+            Snackbar.make(
+                fab,
+                getString(R.string.recording_other_contact, otherName),
+                Snackbar.LENGTH_LONG
+            ).show()
         }
     }
 
+    /**
+     * After a mic-permission check — in practice always granted by the time the user reaches
+     * this screen, but we still gate to match the widget's pattern and survive a revoke.
+     */
     private fun startRecording() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED

@@ -51,6 +51,11 @@ android {
     room {
         schemaDirectory("$projectDir/schemas")
     }
+
+    // So that JVM tests can open a real screen.
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+    }
 }
 
 dependencies {
