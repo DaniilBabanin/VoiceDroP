@@ -16,7 +16,7 @@ android {
         applicationId = "com.voicedrop"
         minSdk = 28
         targetSdk = 36
-        versionCode = 94
+        versionCode = 95
         versionName = "1.4.2.12"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
