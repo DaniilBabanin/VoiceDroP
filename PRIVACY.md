@@ -19,7 +19,7 @@ For security vulnerability reporting and the cryptography export notice, see [SE
 - **The Cloudflare Worker** used for signaling and relay sees ciphertext, IP addresses, connection timing, and stable per-contact key fingerprints — but no plaintext audio, display names, or decryption keys.
 - **STUN servers** (Cloudflare and Google) see your public IP address and UDP port when the app performs NAT discovery.
 - **Forward secrecy applies in transit, not at rest.** Per-message keys protect past traffic against a key compromise, but messages already stored on your device are readable by anyone who can read your device's storage (see Section 5).
-- **Either person can delete a message on both phones.** The other phone removes it when it receives the request, which can take time or fail. See Section 6.
+- **Either person can ask for a message to be deleted on both phones.** Your copy is deleted at once. The other phone deletes its copy when it receives the request, which can take time or fail. See Section 6.
 
 ---
 
@@ -97,7 +97,7 @@ VoiceDrop encrypts every message with a Double Ratchet: an X25519 DH ratchet fee
 
 ## 6. Delete propagation across devices
 
-Either person in a conversation can delete a single message on both phones, whoever sent it: from the message history (long-press the message), or from the notification of a message you received. This also means that **your contact can remove your copy of a message you sent them**.
+Either person in a conversation can delete a single message and ask the other phone to delete its copy, whoever sent it: from the message history (long-press the message), or from the notification of a message you received. This also means that **your contact can remove your copy of a message you sent them**.
 
 When you delete a message, the app:
 
@@ -146,7 +146,7 @@ The developer holds no personal data of yours on any server. Subject access, del
 
 - **Cloudflare** holds the operational logs produced by its edge in front of your Worker and by its STUN service. Erasure or access requests for that data must be directed to Cloudflare via their published process.
 - **Google** holds the operational logs produced by its STUN endpoints. Requests must be directed to Google.
-- **Other VoiceDrop users** hold the copy of any message that you sent to them. There is currently no technical way to remove it from their device remotely (see Section 6); legally, your erasure right against another individual is limited by applicable law.
+- **Other VoiceDrop users** hold the copy of any message that you sent to them. Deleting a message asks their app to delete that copy, but the copy may remain, and copies shared elsewhere are unaffected (see Section 6); legally, your erasure right against another individual is limited by applicable law.
 
 ### 8.4 Children
 

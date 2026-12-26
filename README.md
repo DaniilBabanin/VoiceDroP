@@ -55,7 +55,7 @@ The emoji verification matters. Skip it and the pairing is MITM-able.
 
 Pull down Quick Settings (drag the VoiceDrop tile in if it's missing). Tap the tile, pick a contact, speak. Tile turns red. Tap again to stop and send. A recording still going at 20 minutes is stopped and sent automatically. If the recipient is unreachable, delivery keeps retrying for up to 30 days before the message is marked failed; a failed message keeps its audio and can be retried manually from message history for up to 60 days after it was sent. Incoming messages arrive as notifications → Play.
 
-Message history: tap a contact. Long-press a message to share it or to delete it on both phones; if the other phone is offline, it deletes its copy when it next connects. Delete contact: swipe left. Auto-delete timer (None / 1 h / 24 h / 7 d): overflow menu inside message history.
+Message history: tap a contact. Long-press a message to share it or to delete it. Deleting removes your copy at once and asks the other phone to delete its copy; the other copy may remain, and copies shared elsewhere are unaffected ([PRIVACY.md](PRIVACY.md), section 6). Delete contact: swipe left. Auto-delete timer (None / 1 h / 24 h / 7 d): overflow menu inside message history.
 
 ---
 
