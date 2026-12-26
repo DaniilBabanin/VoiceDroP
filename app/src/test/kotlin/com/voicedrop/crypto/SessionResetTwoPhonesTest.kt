@@ -328,4 +328,31 @@ class SessionResetTwoPhonesTest {
         assertEquals(1, responder.contact().reset_epoch)
         assertBothCanSend(initiator, responder)
     }
+
+    /** The relay or a retry can deliver a request long after the reset it asked for is done. */
+    @Test
+    fun `a request repeated after the reset was confirmed is not answered`() = forEachInitiator { initiator, responder ->
+        initiator.startReset()
+        val request = initiator.wireBytes(initiator.outboxRows(FRAME_KIND_RESET).single())
+        sync(initiator, responder)
+        assertEquals("the reset is done", 0, initiator.outboxRows().size + responder.outboxRows().size)
+
+        clock.now += 60_000
+        responder.receive(request)
+
+        assertEquals(0, responder.outboxRows().size)
+        assertBothCanSend(initiator, responder)
+    }
+
+    @Test
+    fun `a reply that is gone before it was confirmed is made again`() = forEachInitiator { initiator, responder ->
+        initiator.startReset()
+        initiator.flush { responder.receive(it); true }
+        assertEquals("lost on the way", 1, responder.takeOutbox(FRAME_KIND_RESET).size)
+
+        clock.now += 24 * 60 * 60 * 1000
+        sync(initiator, responder)
+
+        assertBothCanSend(initiator, responder)
+    }
 }

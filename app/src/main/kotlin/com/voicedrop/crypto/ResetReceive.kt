@@ -79,7 +79,7 @@ class ResetReceive(
         object KeptOwnReset : Outcome()
         /** Inbound `R_in == contact.R` && !expecting_ack && ack==1: a reply we already have; no-op. */
         object DuplicateAck : Outcome()
-        /** Inbound `R_in < contact.R`: replay or stale; ratchet untouched. */
+        /** Inbound `R_in < contact.R`, or a request whose reset is done: replay or stale; ratchet untouched. */
         object Replayed : Outcome()
         /** Inbound `R_in > contact.R + 16`: jump-ahead cap; ratchet untouched. */
         object JumpAheadCapped : Outcome()
@@ -206,7 +206,8 @@ class ResetReceive(
                 // Never reset, so there is nothing at this epoch to answer.
                 rIn == contact.reset_epoch && contact.reset_nonce == null -> Outcome.Replayed
                 rIn == contact.reset_epoch && resetNonce.contentEquals(contact.reset_nonce) ->
-                    repeatReply(contact, idShared, prekeySS, myRoleIsBob, now)
+                    if (isReplyConfirmed(contactId)) Outcome.Replayed.also { eventLog("reset.dropped done R_in=$rIn") }
+                    else repeatReply(contact, idShared, prekeySS, myRoleIsBob, now)
                 rIn == contact.reset_epoch && !myRoleIsBob -> {
                     eventLog("reset.kept_own contact=$contactId R=$rIn")
                     Outcome.KeptOwnReset
@@ -437,6 +438,15 @@ class ResetReceive(
         eventLog("reset.acknowledged contact=${contact.id} R=${contact.reset_epoch}")
         return Outcome.Acknowledged
     }
+
+    /**
+     * Whether the peer has used the session of the reset we accepted, so it has our reply. A
+     * late copy of its request needs no answer then: the peer would ignore it, and never
+     * confirm it either. The prekey from before the reset starts to expire at that moment,
+     * see [RatchetDecryptAndPersist].
+     */
+    private fun isReplyConfirmed(contactId: String): Boolean =
+        db.prekeyEpochDao().byStatusBlocking(contactId, PrekeyEpochEntity.STATUS_PREVIOUS)?.expires_at != null
 
     /** The peer repeats the request we accepted, so it does not have our reply yet. */
     private fun repeatReply(
