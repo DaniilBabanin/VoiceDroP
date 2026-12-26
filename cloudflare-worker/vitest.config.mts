@@ -1,10 +1,9 @@
-import { cloudflareTest } from '@cloudflare/vitest-pool-workers';
+import { cloudflareTest } from '@cloudflare/vitest-plugin';
 import { defineConfig } from 'vitest/config';
 
-// package.json overrides workerd to 1.20261217.1: it stores values up to 8 MB, as
-// production is documented to. The engines that vitest-pool-workers ships, up to 0.23.0
-// (workerd 1.20260815.1), stop at about 2 MB (measured 2026-12-26), so the largest relay
-// frame could not be tested. Drop the override once the shipped engine is newer.
+// The largest relay frame can only be tested on an engine that stores values up to 8 MB, as
+// production is documented to. workerd 1.20261216.1, which vitest-plugin 1.13.0 ships, does;
+// 1.20260611.1 fails that test with SQLITE_TOOBIG (both measured 2026-12-26).
 export default defineConfig({
   plugins: [
     cloudflareTest({
@@ -12,7 +11,7 @@ export default defineConfig({
       // real wrangler.toml so /pull tests hit the same binding topology as production.
       // Without this, env.SIGNALING_ROOM is undefined in the isolate.
       wrangler: { configPath: './wrangler.toml' },
-      // nodejs_compat is required by the vitest-pool-workers harness only; it is NOT in
+      // nodejs_compat is required by the vitest-plugin harness only; it is NOT in
       // wrangler.toml because the production worker uses just WebCrypto + DO APIs.
       miniflare: { compatibilityFlags: ['nodejs_compat'] },
     }),

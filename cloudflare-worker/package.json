@@ -9,14 +9,11 @@
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
-    "@cloudflare/vitest-pool-workers": "^0.16.15",
-    "@cloudflare/workers-types": "^4.20241205.0",
-    "@noble/curves": "^2.2.0",
-    "typescript": "^6.0.3",
-    "vitest": "~4.1.8",
-    "wrangler": "^4.100.0"
-  },
-  "overrides": {
-    "workerd": "1.20261217.1"
+    "@cloudflare/vitest-plugin": "^1.13.0",
+    "@cloudflare/workers-types": "^5.20261217.1",
+    "@noble/curves": "^2.5.1",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.176.0"
   }
 }

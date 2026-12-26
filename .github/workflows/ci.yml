@@ -97,7 +97,7 @@ jobs:
         with:
           node-version: '24'
 
-      # vitest-pool-workers runs the suite inside workerd. package-lock.json is
+      # @cloudflare/vitest-plugin runs the suite inside workerd. package-lock.json is
       # committed, so `npm ci` gives reproducible dependency resolution. The
       # worker auto-deploys via Cloudflare Git integration with no test gate, so
       # this job is the only automated check of the mailbox-auth crypto (A1).
