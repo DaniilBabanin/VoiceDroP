@@ -1,9 +1,13 @@
 package com.voicedrop.ui
 
+import android.content.Context
 import android.graphics.drawable.ColorDrawable
+import androidx.test.core.app.ApplicationProvider
 import com.voicedrop.storage.MessageEntity
 import com.voicedrop.storage.TransportType
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -53,24 +57,39 @@ class MessageDisplayDiffTest {
         assertFalse(MessageAdapter.DIFF_CALLBACK.areContentsTheSame(failed, sending))
     }
 
-    private fun contactRow(previewDescription: CharSequence?) = ContactRowUiState(
+    private fun contactRow(status: MessageDisplayStatus, previewText: String) = ContactRowUiState(
         id = "c",
         name = "Name",
         avatarDrawable = ColorDrawable(),
-        previewText = "!  0:01",
-        previewDescription = previewDescription,
+        previewText = previewText,
+        previewStatus = status,
+        previewDescription = null,
         timestampText = "now",
         badgeCount = 0,
         isActive = false,
     )
 
     @Test
-    fun `a previewDescription change alone rebinds the contact row`() {
-        // FAILED and TOO_LARGE render the identical "!  0:01" previewText — only
-        // the screen-reader description differs between them.
-        val failed = contactRow("Failed to send")
-        val tooLarge = contactRow("Too large to send")
+    fun `a status change alone rebinds the contact row`() {
+        // The same characters each time: only the colour or the description differs.
+        val delivered = contactRow(MessageDisplayStatus.DELIVERED, "✓✓  0:01")
+        val played = contactRow(MessageDisplayStatus.PLAYED, "✓✓  0:01")
+        assertFalse(ContactAdapter.DIFF_CALLBACK.areContentsTheSame(delivered, played))
 
+        val failed = contactRow(MessageDisplayStatus.FAILED, "!  0:01")
+        val tooLarge = contactRow(MessageDisplayStatus.TOO_LARGE, "!  0:01")
         assertFalse(ContactAdapter.DIFF_CALLBACK.areContentsTheSame(failed, tooLarge))
+
+        assertTrue(ContactAdapter.DIFF_CALLBACK.areContentsTheSame(played, played.copy()))
+    }
+
+    @Test
+    fun `a screen reader hears a different text for every status`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val visible = MessageDisplayStatus.entries - MessageDisplayStatus.DELETED
+        val descriptions = visible.map { sentPreviewDescription(context, it, "0:01") }
+
+        assertEquals(visible.size, descriptions.toSet().size)
+        assertEquals("Played, 0:01", sentPreviewDescription(context, MessageDisplayStatus.PLAYED, "0:01"))
     }
 }

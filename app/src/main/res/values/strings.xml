@@ -46,6 +46,10 @@
     <string name="delete_contact_message">Delete \"%1$s\"? This removes the conversation from this device only — nothing is deleted on %1$s\'s device.</string>
     <string name="delete">Delete</string>
     <string name="notification_action_delete">🗑 Delete for both</string>
+    <string name="message_status_pending_description">Sending</string>
+    <string name="message_status_sent_description">Sent</string>
+    <string name="message_status_delivered_description">Delivered</string>
+    <string name="message_status_played_description">Played</string>
     <string name="message_status_failed_description">Failed to send</string>
     <string name="message_status_too_large_description">Too large to send</string>
     <string name="message_menu_share">Share</string>

@@ -70,13 +70,12 @@ class ContactAdapter(
 
             // Drawable equality is reference-based and would force needless rebinds
             // when AvatarFactory's LRU returns the cached drawable for the same id.
-            // Compare on the render-driving scalars instead. previewDescription is
-            // compared separately from previewText: FAILED and TOO_LARGE render the
-            // same "!" glyph but describe it differently for screen readers.
+            // Compare on the render-driving scalars instead. previewStatus stands for the
+            // colour and the description, which the characters of previewText do not show.
             override fun areContentsTheSame(a: ContactRowUiState, b: ContactRowUiState): Boolean =
                 a.name == b.name &&
                     a.previewText.toString() == b.previewText.toString() &&
-                    a.previewDescription?.toString() == b.previewDescription?.toString() &&
+                    a.previewStatus == b.previewStatus &&
                     a.timestampText == b.timestampText &&
                     a.badgeCount == b.badgeCount &&
                     a.isActive == b.isActive

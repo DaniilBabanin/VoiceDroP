@@ -193,7 +193,8 @@ class ContactListActivity : AppCompatActivity() {
             name = meta.contact.name,
             avatarDrawable = avatar,
             previewText = preview,
-            previewDescription = buildPreviewDescription(status),
+            previewStatus = status,
+            previewDescription = buildPreviewDescription(meta, status),
             timestampText = timestamp,
             badgeCount = meta.unreadCount,
             isActive = isActive,
@@ -264,11 +265,11 @@ class ContactListActivity : AppCompatActivity() {
         return sb
     }
 
-    /** Non-null only for the two failure statuses; null lets the view read [buildPreviewText]'s own text. */
-    private fun buildPreviewDescription(status: MessageDisplayStatus?): CharSequence? = when (status) {
-        MessageDisplayStatus.FAILED -> getString(R.string.message_status_failed_description)
-        MessageDisplayStatus.TOO_LARGE -> getString(R.string.message_status_too_large_description)
-        else -> null
+    /** Null for a received message; the view then reads [buildPreviewText]'s own text. */
+    private fun buildPreviewDescription(meta: ContactRowMeta, status: MessageDisplayStatus?): CharSequence? {
+        val durationMs = meta.lastMessageDurationMs
+        if (status == null || durationMs == null || meta.lastMessageDirection != MessageEntity.DIRECTION_OUTBOUND) return null
+        return sentPreviewDescription(this, status, formatDurationShort(durationMs))
     }
 
     private fun formatDurationShort(ms: Int): String {
