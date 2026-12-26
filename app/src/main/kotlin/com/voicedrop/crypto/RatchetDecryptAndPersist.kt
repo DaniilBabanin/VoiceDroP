@@ -238,8 +238,13 @@ class RatchetDecryptAndPersist(
         val state = RatchetStatePersistence.loadRatchetState(contact, wrapMac)
         val openedAgain = openResealedCopy(state, contact.id, frame, now)
 
-        // B2 — the lifetime cap for this frame (§2.4), then the per-contact cap.
-        val mayAcknowledge = received.receipt_resends < OutboxMaintenance.RECEIPT_RESEND_CAP &&
+        // A copy that opens was sealed anew by the peer, after a reset or a manual retry. It
+        // counts like a first delivery, or else its sender could never learn that we have the
+        // message once the receipts for earlier copies were used up. Nobody else can make one.
+        val resends = if (openedAgain) 0 else received.receipt_resends + 1
+
+        // B2 — the cap for repeats of one copy (§2.4), then the per-contact cap.
+        val mayAcknowledge = resends <= OutboxMaintenance.RECEIPT_RESEND_CAP &&
             outboxDao.countPendingReceiptsForContactBlocking(contact.id) <
             OutboxMaintenance.OUTBOX_RECEIPT_CAP_PER_CONTACT &&
             state.dhrPub != null // after a reset, the higher side cannot send yet
@@ -247,7 +252,7 @@ class RatchetDecryptAndPersist(
         if (mayAcknowledge) {
             // Repairs "DATA delivered, RECEIPT lost" with exactly one new RECEIPT.
             upsertContactBlocking(enqueueReceiptInsideTxn(state, frame.uuid, contact, peerFp, now))
-            db.receivedFrameDao().incrementReceiptResends(contact.id, frame.uuid)
+            db.receivedFrameDao().setReceiptResends(contact.id, frame.uuid, resends)
         } else if (openedAgain) {
             upsertContactBlocking(RatchetStatePersistence.saveRatchetState(contact, state, wrapMac))
         }

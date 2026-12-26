@@ -2,6 +2,7 @@ package com.voicedrop.network
 
 import com.voicedrop.crypto.ContactMutexRegistry
 import com.voicedrop.storage.MessageEntity
+import com.voicedrop.storage.OutboxMaintenance
 import com.voicedrop.storage.PendingOutboundFrameEntity.Companion.FRAME_KIND_DATA
 import com.voicedrop.storage.PendingOutboundFrameEntity.Companion.FRAME_KIND_RECEIPT
 import com.voicedrop.testing.TestClock
@@ -137,5 +138,55 @@ class ManualRetryTwoPhonesTest {
         assertEquals(MessageEntity.DELIVERY_DELIVERED, alice.messages().single().delivery_state)
         assertEquals("nothing is sent again", 0, alice.outboxRows(FRAME_KIND_DATA).size)
         assertFalse("nor can it be retried", ManualRetry.retry(alice.db, uuid, clock.now))
+    }
+
+    /** Bob has the message, but [lostReceipts] receipts got lost, so Alice gave it up after 30 days. */
+    private suspend fun giveUpAfterLosing(lostReceipts: Int, alice: TestPhone, bob: TestPhone): String {
+        alice.send(TestPhone.voice("audio"))
+        repeat(lostReceipts) {
+            alice.flush { bob.receive(it); true }
+            assertEquals("receipt ${it + 1}", 1, bob.takeOutbox(FRAME_KIND_RECEIPT).size)
+            clock.now += DAY_MS
+        }
+        clock.now += PendingOutboxReplay.MAX_AGE_MS
+        alice.flush { error("give up by age only") }
+        assertEquals(MessageEntity.DELIVERY_GAVE_UP, alice.messages().single().delivery_state)
+        return alice.messages().single().uuid
+    }
+
+    @Test
+    fun allReceiptsOfTheFirstCopyLost_retried_isConfirmed() = runBlocking {
+        val (alice, bob) = pair()
+        val uuid = giveUpAfterLosing(1 + OutboxMaintenance.RECEIPT_RESEND_CAP, alice, bob)
+
+        assertTrue(ManualRetry.retry(alice.db, uuid, clock.now))
+        TestPhone.sync(alice, bob)
+
+        assertEquals(MessageEntity.DELIVERY_DELIVERED, alice.messages().single().delivery_state)
+        assertEquals(1, bob.messages().size)
+        assertEquals("nothing left to send", 0, alice.outboxRows().size + bob.outboxRows().size)
+    }
+
+    /** Someone on the way could send a captured frame again as often as they like. */
+    @Test
+    fun repeatsOfTheRetriedCopy_haveTheirOwnCap() = runBlocking {
+        val (alice, bob) = pair()
+        val uuid = giveUpAfterLosing(1 + OutboxMaintenance.RECEIPT_RESEND_CAP, alice, bob)
+        assertTrue(ManualRetry.retry(alice.db, uuid, clock.now))
+        lateinit var retriedCopy: ByteArray
+        alice.flush { retriedCopy = it; true }
+
+        val receipts = (1..20).sumOf {
+            bob.receive(retriedCopy)
+            bob.takeOutbox(FRAME_KIND_RECEIPT).size
+        }
+
+        assertEquals(1 + OutboxMaintenance.RECEIPT_RESEND_CAP, receipts)
+        assertEquals(1, bob.messages().size)
+        assertEquals("not taken for tampering", 0, bob.contact().consecutive_aead_failures)
+    }
+
+    private companion object {
+        const val DAY_MS = 24 * 60 * 60 * 1000L
     }
 }

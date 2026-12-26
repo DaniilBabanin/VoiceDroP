@@ -32,7 +32,7 @@ class ReceivedFrameEntity(
     val contact_id: String,
     val frame_uuid: ByteArray,
     val received_at: Long,
-    /** Receipts sent again for this frame, see [OutboxMaintenance.RECEIPT_RESEND_CAP]. */
+    /** Receipts sent again for the last copy that was opened, see [OutboxMaintenance.RECEIPT_RESEND_CAP]. */
     @ColumnInfo(defaultValue = "0")
     val receipt_resends: Int = 0
 ) {
@@ -60,10 +60,10 @@ interface ReceivedFrameDao {
     fun find(contactId: String, frameUuid: ByteArray): ReceivedFrameEntity?
 
     @Query(
-        "UPDATE received_frames SET receipt_resends = receipt_resends + 1 " +
+        "UPDATE received_frames SET receipt_resends = :resends " +
             "WHERE contact_id = :contactId AND frame_uuid = :frameUuid"
     )
-    fun incrementReceiptResends(contactId: String, frameUuid: ByteArray): Int
+    fun setReceiptResends(contactId: String, frameUuid: ByteArray, resends: Int): Int
 
     @Query("DELETE FROM received_frames WHERE received_at < :before")
     suspend fun deleteOlderThan(before: Long): Int
