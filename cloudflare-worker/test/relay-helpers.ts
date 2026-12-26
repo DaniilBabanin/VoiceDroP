@@ -85,8 +85,9 @@ export class TestRoom {
       state.getWebSockets().map((ws) => ws.deserializeAttachment()));
     const before = countHellos(await attachments());
     await runInDurableObject(this.stub(), (_instance, state) => {
-      state.getWebSockets().find((ws) => ws.deserializeAttachment() === null)!
-        .serializeAttachment({ authedFp: fpHex });
+      const socket = state.getWebSockets().find((ws) =>
+        ws.readyState === WebSocket.OPEN && !ws.deserializeAttachment()?.authedFp)!;
+      socket.serializeAttachment({ ...socket.deserializeAttachment(), authedFp: fpHex });
     });
     connection.socket.send(JSON.stringify({ type: 'hello', fingerprint: fpHex, stunAddr }));
     await vi.waitFor(async () => expect(countHellos(await attachments())).toBe(before + 1));

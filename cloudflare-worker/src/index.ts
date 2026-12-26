@@ -126,14 +126,15 @@ export default {
 // Per-WebSocket attachment. Survives DO hibernation; the runtime persists it
 // next to the WebSocket and re-supplies it on wake via deserializeAttachment().
 // Auth-first handshake: auth_request/auth_response run with no presence state;
-// `authedFp` is set only after the DH proof verifies, and `hello` is accepted
-// only for that fingerprint.
+// `authedFp` is set only after the DH proof verifies, and only for one of the room's
+// two `members`; `hello` is accepted only for that fingerprint.
 //
 // A phone can have several connections: the lasting one it listens on, a short one for
 // every send attempt, and one that broke but was not closed yet. They look the same from
 // here, so all of them count: the phone is online while any is open, and gets its messages
 // on all of them. The app ignores what it does not need on the short one.
 type WsAttach = {
+  members?: string[]; // the two fingerprints in the room key, set when the socket opens
   // Set by hello. `stunAddr` is the phone's newest address, on all its connections.
   // `helloOrder` counts up within a phone.
   fingerprint?: string; stunAddr?: string; helloOrder?: number;
@@ -322,6 +323,8 @@ export class SignalingRoom implements DurableObject {
       return new Response('OK', { status: 200 });
     }
 
+    const signalMatch = url.pathname.match(/^\/signal\/([a-f0-9]{64})([a-f0-9]{64})$/);
+    if (!signalMatch) return new Response('Not Found', { status: 404 });
     const upgradeHeader = request.headers.get('Upgrade');
     if (!upgradeHeader || upgradeHeader.toLowerCase() !== 'websocket') {
       return new Response('Expected WebSocket', { status: 426 });
@@ -337,6 +340,7 @@ export class SignalingRoom implements DurableObject {
     // for duration only while a handler (webSocketMessage / fetch / alarm) runs,
     // not while the WS sits idle.
     this.state.acceptWebSocket(server);
+    server.serializeAttachment({ members: [signalMatch[1], signalMatch[2]] } as WsAttach);
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -486,7 +490,11 @@ export class SignalingRoom implements DurableObject {
       const kp = await getServerKeyPair(this.state.storage);
       const ok = await verifyProof(kp.privateKey, identityPubRaw, nonce, fpBytes, signal.mac);
       if (!ok) return;
-      ws.serializeAttachment({ ...a, authedFp: toHex(fpBytes) } as WsAttach);
+      // The proof shows who this is, not that they belong here. Anyone who knows both
+      // fingerprints, such as a shared contact, can work out the room key.
+      const provenFp = toHex(fpBytes);
+      if (!a.members?.includes(provenFp)) return;
+      ws.serializeAttachment({ ...a, authedFp: provenFp } as WsAttach);
       const secret = await getAuthSecret(this.state.storage);
       const { token, expiresAt } = await mintToken(secret, fpBytes, Date.now());
       ws.send(JSON.stringify({ type: 'auth_token', token, expiresAt }));
