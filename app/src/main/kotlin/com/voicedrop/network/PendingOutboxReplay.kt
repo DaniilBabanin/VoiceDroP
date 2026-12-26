@@ -69,6 +69,8 @@ class PendingOutboxReplay(
         while (reached != false) {
             val contact = io { db.contactDao().getByIdBlocking(contactId) } ?: break
             val row = io { nextDueRow(contact) } ?: break
+            // Sending the rows before this one may have taken a while.
+            if (giveUpIfExpired(row)) continue
             try {
                 if (needsSealing(row, contact)) {
                     prepare(row) // it stays due, so the next turn sends it
@@ -197,14 +199,17 @@ class PendingOutboxReplay(
         else -> null
     }
 
+    /** Also reaches rows that wait for a session, which are never due. */
     private suspend fun giveUpExpired(contactId: String) {
-        val now = clock()
-        val rows = io { db.pendingOutboundFrameDao().getHeadersBlocking(contactId) }
-        for (row in rows) {
-            val isWornOut = row.frame_kind == PendingOutboundFrameEntity.FRAME_KIND_RECEIPT &&
-                row.attempts >= RECEIPT_MAX_FAILURES
-            if (isWornOut || now >= expiresAt(row)) giveUp(row, "expired")
-        }
+        io { db.pendingOutboundFrameDao().getHeadersBlocking(contactId) }.forEach { giveUpIfExpired(it) }
+    }
+
+    private suspend fun giveUpIfExpired(row: OutboxRowHeader): Boolean {
+        val isWornOut = row.frame_kind == PendingOutboundFrameEntity.FRAME_KIND_RECEIPT &&
+            row.attempts >= RECEIPT_MAX_FAILURES
+        val isExpired = isWornOut || clock() >= expiresAt(row)
+        if (isExpired) giveUp(row, "expired")
+        return isExpired
     }
 
     private suspend fun giveUp(

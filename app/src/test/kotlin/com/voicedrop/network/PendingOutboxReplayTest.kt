@@ -215,6 +215,20 @@ class PendingOutboxReplayTest {
     }
 
     @Test
+    fun rowThatExpiresWhileAnEarlierOneIsSent_isNotSent() = runBlocking {
+        queue(1, FRAME_KIND_DATA, createdAt = 0, message = true)
+        queue(2, FRAME_KIND_DATA, createdAt = 1_000, message = true)
+        now = PendingOutboxReplay.MAX_AGE_MS - 1_000
+        val sent = mutableListOf<ByteArray>()
+
+        pass { sent += it; now += 15_000; Handover.DIRECT }
+
+        assertArrayEquals("only the first", frameOf(1), sent.single())
+        assertNull(row(2))
+        assertEquals(MessageEntity.DELIVERY_GAVE_UP, deliveryState(2))
+    }
+
+    @Test
     fun receipt_isGivenUpAfterTenFailures() = runBlocking {
         queue(1, FRAME_KIND_RECEIPT)
         repeat(PendingOutboxReplay.RECEIPT_MAX_FAILURES) {
