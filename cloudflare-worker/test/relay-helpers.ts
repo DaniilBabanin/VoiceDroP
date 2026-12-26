@@ -73,6 +73,24 @@ export class TestRoom {
     return runInDurableObject(this.stub(), (instance) => (instance as SignalingRoom).alarm());
   }
 
+  /** Connects a phone as the app does: authenticated (without the handshake), then hello.
+   *  Returns the messages it receives, which keep arriving. */
+  async connect(fpHex: string, stunAddr: string): Promise<string[]> {
+    const received: string[] = [];
+    const res = await worker.fetch(new Request(`https://x/signal/${this.roomKey}`, {
+      headers: { Upgrade: 'websocket' },
+    }), testEnv);
+    const socket = res.webSocket!;
+    socket.accept();
+    socket.addEventListener('message', (event) => { received.push(String(event.data)); });
+    await runInDurableObject(this.stub(), (_instance, state) => {
+      const newest = state.getWebSockets().find((ws) => ws.deserializeAttachment() === null)!;
+      newest.serializeAttachment({ authedFp: fpHex });
+    });
+    socket.send(JSON.stringify({ type: 'hello', fingerprint: fpHex, stunAddr }));
+    return received;
+  }
+
   /** Authenticated WebSocket for the recipient; resolves once it owns the primary role. */
   async connectRecipient(): Promise<string[]> {
     const received: string[] = [];

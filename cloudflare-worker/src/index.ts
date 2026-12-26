@@ -432,12 +432,20 @@ export class SignalingRoom implements DurableObject {
       if (a.authedFp !== fingerprint) {
         return;
       }
-      const becomePrimary = !this.primaryFor(fingerprint);
-      ws.serializeAttachment({ ...a, fingerprint, stunAddr, primary: becomePrimary } as WsAttach);
+      const primary = this.primaryFor(fingerprint);
+      // For every send attempt the app opens a second connection, only to learn the peer's
+      // address. Announcing that one as well made the peer try at once, whose attempt woke
+      // this phone again: two phones with queued messages never got to wait between tries.
+      const reachableAnew = !primary || this.attach(primary)?.stunAddr !== stunAddr;
+      ws.serializeAttachment({ ...a, fingerprint, stunAddr, primary: !primary } as WsAttach);
+      if (primary && reachableAnew) {
+        // Peers are told the address of the primary, so it must be the newest one.
+        primary.serializeAttachment({ ...this.attach(primary), stunAddr } as WsAttach);
+      }
 
-      this.broadcastPresence(fingerprint, true);
+      if (reachableAnew) this.broadcastPresence(fingerprint, true);
 
-      // Exchange peer_hello with every other primary in the room
+      // Tell this socket the address of every other primary in the room, and them ours
       for (const peer of this.allPrimaries()) {
         const pa = this.attach(peer);
         if (!pa || pa.fingerprint === fingerprint || peer === ws) continue;
@@ -446,6 +454,7 @@ export class SignalingRoom implements DurableObject {
         } catch {
           // ignore
         }
+        if (!reachableAnew) continue;
         try {
           peer.send(JSON.stringify({ type: 'peer_hello', fingerprint, stunAddr }));
         } catch {
