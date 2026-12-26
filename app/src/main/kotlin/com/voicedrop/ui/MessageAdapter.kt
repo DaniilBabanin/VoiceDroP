@@ -25,7 +25,8 @@ import com.voicedrop.storage.TransportType
 import java.io.File
 
 class MessageAdapter(
-    private val onShareRequest: (MessageEntity) -> Unit = {}
+    private val onMenuRequest: (anchor: View, message: MessageEntity, canShare: Boolean) -> Unit = { _, _, _ -> },
+    private val onRetryRequest: (MessageEntity) -> Unit = {}
 ) : ListAdapter<MessageEntity, MessageAdapter.ViewHolder>(DIFF_CALLBACK) {
 
     private var playingUuid: String? = null
@@ -81,7 +82,7 @@ class MessageAdapter(
     override fun onBindViewHolder(holder: ViewHolder, position: Int) {
         val item = getItem(position)
         val isPlaying = playingUuid == item.uuid
-        holder.bind(item, isPlaying, if (isPlaying) playingProgress else 0f, onShareRequest)
+        holder.bind(item, isPlaying, if (isPlaying) playingProgress else 0f, onMenuRequest, onRetryRequest)
     }
 
     class ViewHolder(view: View) : RecyclerView.ViewHolder(view) {
@@ -89,6 +90,7 @@ class MessageAdapter(
         private val durationText: TextView = view.findViewById(R.id.durationText)
         private val infoText: TextView = view.findViewById(R.id.infoText)
         private val playButton: ImageButton = view.findViewById(R.id.playButton)
+        private val retryButton: ImageButton = view.findViewById(R.id.retryButton)
         private val waveformView: WaveformView = view.findViewById(R.id.waveform_view)
 
         fun setProgress(progress: Float) {
@@ -99,7 +101,8 @@ class MessageAdapter(
             message: MessageEntity,
             isPlaying: Boolean,
             progress: Float,
-            onShareRequest: (MessageEntity) -> Unit,
+            onMenuRequest: (anchor: View, message: MessageEntity, canShare: Boolean) -> Unit,
+            onRetryRequest: (MessageEntity) -> Unit,
         ) {
             val ctx = itemView.context
             val isOutbound = message.direction == MessageEntity.DIRECTION_OUTBOUND
@@ -127,8 +130,12 @@ class MessageAdapter(
                 )
             )
 
+            val status = message.displayStatus()
             durationText.text = formatDuration(message.durationMs)
-            infoText.text = buildInfoSpannable(message)
+            infoText.text = buildInfoSpannable(message, status)
+            // A bare "!" glyph doesn't say *why* to a screen reader; spell it out.
+            // Null falls back to reading infoText's own text for every other status.
+            infoText.contentDescription = buildFailureDescription(message, status)
 
             waveformView.setPeaks(message.waveformPeaks)
             waveformView.setProgress(progress)
@@ -155,8 +162,18 @@ class MessageAdapter(
             }
 
             card.setOnLongClickListener {
-                if (canPlay) { onShareRequest(message); true } else false
+                onMenuRequest(card, message, canPlay)
+                true
             }
+
+            // Hidden on every row but a retryable one; set unconditionally so a
+            // recycled holder never carries a stale listener for the wrong message.
+            retryButton.visibility = if (ManualRetry.isEligible(message, System.currentTimeMillis())) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
+            retryButton.setOnClickListener { onRetryRequest(message) }
         }
 
         private fun formatDuration(ms: Int): String {
@@ -164,11 +181,11 @@ class MessageAdapter(
             return "%d:%02d".format(totalSecs / 60, totalSecs % 60)
         }
 
-        private fun buildInfoSpannable(message: MessageEntity): CharSequence {
+        private fun buildInfoSpannable(message: MessageEntity, status: MessageDisplayStatus): CharSequence {
             val sb = SpannableStringBuilder()
             sb.append(formatTimestamp(message.createdAt))
 
-            statusGlyph(message.state)?.let { (glyph, colored) ->
+            statusGlyph(status)?.let { (glyph, colored) ->
                 sb.append("  ·  ")
                 val start = sb.length
                 sb.append(glyph)
@@ -193,14 +210,26 @@ class MessageAdapter(
             return sb
         }
 
-        private fun statusGlyph(state: Int): Pair<String, Boolean>? = when (state) {
-            MessageEntity.STATE_OUTBOX -> "…" to false
-            MessageEntity.STATE_SENT -> "✓" to false
-            MessageEntity.STATE_DELIVERED -> "✓✓" to false
-            MessageEntity.STATE_PLAYED -> "✓✓" to true
-            MessageEntity.STATE_DELETED -> "⌫" to false
-            MessageEntity.STATE_UNDELIVERABLE -> "!" to false
-            else -> null
+        private fun statusGlyph(status: MessageDisplayStatus): Pair<String, Boolean>? = when (status) {
+            MessageDisplayStatus.PENDING -> "…" to false
+            MessageDisplayStatus.SENT -> "✓" to false
+            MessageDisplayStatus.DELIVERED -> "✓✓" to false
+            MessageDisplayStatus.PLAYED -> "✓✓" to true
+            MessageDisplayStatus.DELETED -> "⌫" to false
+            MessageDisplayStatus.FAILED, MessageDisplayStatus.TOO_LARGE -> "!" to false
+        }
+
+        /** Non-null only for the two failure statuses; null lets the view read its own text. */
+        private fun buildFailureDescription(message: MessageEntity, status: MessageDisplayStatus): String? {
+            val ctx = itemView.context
+            val reason = when (status) {
+                MessageDisplayStatus.FAILED -> ctx.getString(R.string.message_status_failed_description)
+                MessageDisplayStatus.TOO_LARGE -> ctx.getString(R.string.message_status_too_large_description)
+                else -> return null
+            }
+            val parts = mutableListOf(formatTimestamp(message.createdAt), reason)
+            transportGlyph(message.transport)?.let { parts += it }
+            return parts.joinToString("  ·  ")
         }
 
         private fun transportGlyph(transport: TransportType): String? = when (transport) {
@@ -226,7 +255,8 @@ class MessageAdapter(
     }
 
     companion object {
-        private val DIFF_CALLBACK = object : DiffUtil.ItemCallback<MessageEntity>() {
+        // internal, not private: unit-tested directly (MessageDisplayDiffTest).
+        internal val DIFF_CALLBACK = object : DiffUtil.ItemCallback<MessageEntity>() {
             override fun areItemsTheSame(a: MessageEntity, b: MessageEntity) = a.uuid == b.uuid
 
             // MessageEntity.equals is uuid-only (ByteArray fields can't safely use

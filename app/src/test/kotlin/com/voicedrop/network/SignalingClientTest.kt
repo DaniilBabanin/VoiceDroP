@@ -2,6 +2,9 @@ package com.voicedrop.network
 
 import com.google.crypto.tink.subtle.X25519
 import com.voicedrop.crypto.IdentityKeys
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
@@ -56,6 +59,9 @@ class SignalingClientTest {
     private lateinit var identityKeys: FakeIdentityKeys
     private lateinit var ownFingerprint: String
     private val stunAddr = "192.0.2.10:9000"
+    // Starts at a real timestamp so expiresAt values far in the future (used by tests
+    // that don't care about expiry) stay valid; tests that do care move this directly.
+    private var fakeNow = System.currentTimeMillis()
     // encodeDefaults so server→client `encodeToString` emits the defaulted `type` field
     // (production worker sends it; client's parseSignal dispatches on it). Mirrors
     // SignalingClient's own json. Other tests only decode with this json, so this is safe.
@@ -87,7 +93,7 @@ class SignalingClientTest {
         server.start()
 
         val url = "ws://${server.hostName}:${server.port}"
-        client = SignalingClient(url, ownFingerprint, identityKeys)
+        client = SignalingClient(url, ownFingerprint, identityKeys, clock = { fakeNow })
         assertTrue(client.connect("room-1", stunAddr))
     }
 
@@ -257,5 +263,67 @@ class SignalingClientTest {
             while (client.authToken == null) kotlinx.coroutines.delay(20)
         }
         assertEquals("test-token", client.authToken)
+    }
+
+    @Test
+    fun authToken_treatedAsMissingAtTheExpiryMargin() = runBlocking {
+        drainHandshakeFromClient()
+        val expiresAt = fakeNow + 1_000_000L
+        serverSocket.get()!!.send(json.encodeToString(Signal.AuthToken(token = "t1", expiresAt = expiresAt)))
+        withTimeout(5_000L) { while (client.authToken == null) delay(20) }
+
+        fakeNow = expiresAt - SignalingClient.TOKEN_EXPIRY_MARGIN_MS - 1
+        assertEquals("just inside the margin: still usable", "t1", client.authToken)
+
+        fakeNow = expiresAt - SignalingClient.TOKEN_EXPIRY_MARGIN_MS
+        assertEquals("at the margin: treated as already gone", null, client.authToken)
+    }
+
+    @Test
+    fun ensureFreshToken_concurrentCallersShareOneRefresh() = runBlocking {
+        drainHandshakeFromClient()
+
+        // Both calls run on their own thread: the main (test) thread needs to stay free
+        // to drive the mock server's blocking queue/send calls while they are in flight.
+        val first = async(Dispatchers.IO) { client.ensureFreshToken() }
+        val authReq = nextServerMessage()
+        assertEquals("auth_request", json.parseToJsonElement(authReq).jsonObject["type"]?.jsonPrimitive?.content)
+
+        val second = async(Dispatchers.IO) { client.ensureFreshToken() }
+        // second must not fire its own auth_request — it shares first's in-flight one.
+        assertEquals(null, serverReceived.poll(300, TimeUnit.MILLISECONDS))
+
+        serverSocket.get()!!.send(json.encodeToString(Signal.AuthToken(token = "shared", expiresAt = fakeNow + 1_000_000L)))
+
+        assertEquals("shared", withTimeout(5_000L) { first.await() })
+        assertEquals("shared", withTimeout(5_000L) { second.await() })
+    }
+
+    @Test
+    fun ensureFreshToken_timeoutEndsTheWaitOfEveryoneSharingIt() = runBlocking {
+        drainHandshakeFromClient()
+        val first = async(Dispatchers.IO) { client.ensureFreshToken(timeoutMs = 500) }
+        nextServerMessage() // first's auth_request, which is never answered
+
+        val second = async(Dispatchers.IO) { client.ensureFreshToken(timeoutMs = 60_000) }
+
+        assertEquals(null, withTimeout(5_000L) { first.await() })
+        assertEquals("second does not wait for an answer that cannot reach it", null, withTimeout(5_000L) { second.await() })
+    }
+
+    @Test
+    fun ensureFreshToken_timeoutLeavesTheNextRefreshWorking() = runBlocking {
+        drainHandshakeFromClient()
+
+        assertEquals(null, client.ensureFreshToken(timeoutMs = 50))
+        nextServerMessage() // the auth_request the timed-out call sent
+
+        val second = async(Dispatchers.IO) { client.ensureFreshToken() }
+        val authReq2 = nextServerMessage()
+        assertEquals("auth_request", json.parseToJsonElement(authReq2).jsonObject["type"]?.jsonPrimitive?.content)
+        serverSocket.get()!!.send(
+            json.encodeToString(Signal.AuthToken(token = "after-timeout", expiresAt = fakeNow + 1_000_000L))
+        )
+        assertEquals("after-timeout", withTimeout(5_000L) { second.await() })
     }
 }

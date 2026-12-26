@@ -1,5 +1,6 @@
 package com.voicedrop.storage
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 
@@ -46,6 +47,9 @@ data class ContactEntity(
     val reset_epoch: Int = 0,
     val reset_nonce: ByteArray? = null,
     val expecting_ack: Int = 0,
+    /** When this phone entered [reset_epoch]. See [com.voicedrop.crypto.shouldOfferRePairing]. */
+    @ColumnInfo(defaultValue = "0")
+    val reset_started_at: Long = 0L,
     val auto_reset_window_start: Long = 0L,
     val auto_reset_count_24h: Int = 0,
     val last_auto_reset_at: Long = 0L,
@@ -69,6 +73,13 @@ data class ContactEntity(
 
     override fun hashCode(): Int = id.hashCode()
 }
+
+/**
+ * Pairing builds a contact from scratch. On a re-pair, [previous] is the row it
+ * replaces: carry over what the user chose, so the timer does not switch off silently.
+ */
+fun ContactEntity.keepingUserSettingsOf(previous: ContactEntity?): ContactEntity =
+    if (previous == null) this else copy(autoDeleteAfterMs = previous.autoDeleteAfterMs)
 
 /**
  * §3.1 — true iff this row was marked verified AND the stored binding still matches

@@ -84,7 +84,7 @@ object VoiceMessageShare {
                     if (len <= 0 || len > buf.remaining()) break
                     val packet = ByteArray(len)
                     buf.get(packet)
-                    val pcm = decoder.decode(packet)
+                    val pcm = decoder.decodeOrNull(packet) ?: break
                     val pcmByteBuf = ByteBuffer.allocate(pcm.size * 2).order(ByteOrder.LITTLE_ENDIAN)
                     for (s in pcm) pcmByteBuf.putShort(s)
                     raf.write(pcmByteBuf.array())

@@ -6,6 +6,7 @@ import com.voicedrop.storage.ContactEntity
 import com.voicedrop.storage.MessageEntity
 import com.voicedrop.storage.OutboxMaintenance
 import com.voicedrop.storage.PendingOutboundFrameEntity
+import com.voicedrop.storage.ReceivedFrameEntity
 import com.voicedrop.storage.SkippedKeyMaintenance
 import com.voicedrop.storage.SkippedMessageKeyEntity
 import com.voicedrop.util.bytesToHex
@@ -25,9 +26,9 @@ import java.util.concurrent.Callable
  *
  *   1. Acquire per-contact [ContactMutexRegistry] mutex (same one DR7 uses).
  *   2. On [Dispatchers.IO], inside a Room `runInTransaction`:
- *        a. UUID dedup against `messages`. If hit and DATA → re-enqueue RECEIPT
- *           (recovers from a lost prior RECEIPT) and return without re-advancing
- *           the receiving chain.
+ *        a. UUID dedup against the `received_frames` ledger, which knows every
+ *           opened frame, with or without a message row. If hit and DATA →
+ *           re-enqueue RECEIPT (recovers from a lost prior RECEIPT) and return.
  *        b. Load contact + ratchet state.
  *        c. [Ratchet.decrypt] (clone-then-commit). AEAD failure throws
  *           [RatchetCryptoFailure] and the txn rolls back leaving state untouched.
@@ -36,8 +37,8 @@ import java.util.concurrent.Callable
  *           AEAD success because [Ratchet.decrypt] only calls put/remove after
  *           the AEAD seal opens.
  *        d. Save new ratchet state; reset the consecutive-AEAD-failure counter.
- *        e. DATA → insert message row, then `enqueueReceipt`. RECEIPT → just
- *           return the plaintext for the [dr11] inbound handler.
+ *        e. Record the frame in the ledger. DATA → insert message row, then
+ *           `enqueueReceipt`. RECEIPT → apply it to the acknowledged message.
  *        f. `enforceSkippedCap` — FIFO eviction to 2000 (DR9 owns the constants
  *           and the open-time sweep; we keep the cap call here so the DR8 path
  *           is the single source of insert pressure).
@@ -57,6 +58,9 @@ class RatchetDecryptAndPersist(
     private val newUuid: () -> ByteArray = ::defaultUuidBytes
 ) {
 
+    private val receiptHandler = ReceiptInboundHandler(db, clock)
+    private val sealer = RatchetSealer(db, wrapMac, ownFingerprint32)
+
     init {
         require(ownFingerprint32.size == 32) { "ownFingerprint32 must be 32 bytes" }
     }
@@ -66,20 +70,22 @@ class RatchetDecryptAndPersist(
      *   - [Delivered] — DATA frame opened, message row persisted, RECEIPT in outbox.
      *   - [DuplicateData] — DATA frame already in DB; ratchet untouched, a fresh
      *     RECEIPT was re-enqueued (recovers from a lost prior RECEIPT).
-     *   - [ReceiptDecrypted] — RECEIPT frame opened; caller hands `ackedUuid`
-     *     and `plaintext` to the [dr11] inbound-RECEIPT handler.
+     *   - [ReceiptDecrypted] — RECEIPT frame opened and applied to the message it
+     *     acknowledges, see [ReceiptInboundHandler].
      */
     sealed class Result {
-        class Delivered(val plaintext: ByteArray, val messageUuidHex: String) : Result()
-        class DuplicateData(val messageUuidHex: String) : Result()
-        class ReceiptDecrypted(val ackedUuid: ByteArray, val plaintext: ByteArray) : Result()
-        /** RECEIPT frame UUID collided with a stored message UUID — vanishingly rare; benign no-op. */
+        class Delivered(val plaintext: ByteArray, val frameUuid: ByteArray) : Result()
+        object DuplicateData : Result()
+        class ReceiptDecrypted(val ackedUuid: ByteArray) : Result()
+        /** RECEIPT frame already applied. */
         object DuplicateReceipt : Result()
     }
 
     /**
      * Decrypt + persist a DATA or RECEIPT frame for [contactId].
      *
+     * @param countFailure whether an AEAD failure counts towards the "messages can't be
+     *   decrypted" prompt. False while the same frame will be tried again.
      * @param buildInboundMessage caller-supplied factory for the INBOUND
      *   [MessageEntity]. Only invoked on the DATA fresh-delivery path. Receives
      *   the decrypted plaintext, the frame UUID (hex + bytes), and the wire
@@ -103,6 +109,7 @@ class RatchetDecryptAndPersist(
     suspend fun receive(
         contactId: String,
         frame: FrameCodec.DecodedFrame,
+        countFailure: Boolean = true,
         buildInboundMessage: (
             plaintext: ByteArray,
             frameUuidHex: String,
@@ -118,8 +125,10 @@ class RatchetDecryptAndPersist(
             // §8.2 — counter increment lives OUTSIDE the txn so AEAD-failure
             // churn from an attacker cannot lock the DB. [dr14] reads this
             // counter to decide whether to surface the soft prompt.
-            withContext(Dispatchers.IO) {
-                bumpConsecutiveAeadFailuresOutsideTxn(contactId, clock())
+            if (countFailure) {
+                withContext(Dispatchers.IO) {
+                    bumpConsecutiveAeadFailuresOutsideTxn(contactId, clock())
+                }
             }
             throw e
         }
@@ -134,15 +143,16 @@ class RatchetDecryptAndPersist(
     ): Result {
         val frameUuidHex = bytesToHex(frame.uuid)
 
-        // 1) UUID dedup against `messages` is cheap and lets us avoid even
-        //    loading ratchet state on a re-delivery storm.
-        val already = isMessageInDb(frameUuidHex)
+        // 1) UUID dedup is cheap and lets us avoid even loading ratchet state on
+        //    a re-delivery storm. It must come before decryption: the key of a
+        //    frame that was opened is gone, so a second try would look like tampering.
+        val already = db.receivedFrameDao().find(contactId, frame.uuid)
         val contact = loadContactBlocking(contactId)
         val peerFp = peerFingerprintOf(contact)
         val now = clock()
 
-        if (already) {
-            return handleDuplicate(contact, frame, frameUuidHex, peerFp, now)
+        if (already != null) {
+            return handleDuplicate(contact, frame, already, peerFp, now)
         }
 
         val state = RatchetStatePersistence.loadRatchetState(contact, wrapMac)
@@ -165,11 +175,12 @@ class RatchetDecryptAndPersist(
         // 3) Persist new ratchet state + zero the AEAD-failure heuristic counter.
         val contactAfterRecv = RatchetStatePersistence.saveRatchetState(contact, state, wrapMac)
             .copy(consecutive_aead_failures = 0, consecutive_aead_failures_window_start = 0L)
+        db.receivedFrameDao().insert(ReceivedFrameEntity(contactId, frame.uuid, received_at = now))
 
         return when (frame.kind) {
             FrameCodec.FRAME_KIND_DATA -> {
                 val message = buildInboundMessage(plaintext, frameUuidHex, frame.uuid, frame.timestampMs)
-                if (message != null) insertInboundMessageBlocking(message)
+                if (message != null) db.messageDao().insertBlocking(message)
 
                 // B2 — enqueue the authenticated RECEIPT only if under the per-contact
                 // cap. Past the cap we still persist the message and the advanced
@@ -185,14 +196,22 @@ class RatchetDecryptAndPersist(
                     upsertContactBlocking(contactAfterRecv)
                 }
 
+                if (belongsToCurrentSession(state, frame)) {
+                    confirmResetReply(contactId, now)
+                    if (mustAnswerGreeting(contact, plaintext, peerFp)) {
+                        sealer.enqueueInsideTxn(contactId, MessagePayload.encodeHello(), newUuid(), now)
+                    }
+                }
+
                 enforceSkippedCap(contactId)
-                Result.Delivered(plaintext, frameUuidHex)
+                Result.Delivered(plaintext, frame.uuid)
             }
             FrameCodec.FRAME_KIND_RECEIPT -> {
                 upsertContactBlocking(contactAfterRecv)
                 enforceSkippedCap(contactId)
                 val ackedUuid = parseReceiptAcked(plaintext)
-                Result.ReceiptDecrypted(ackedUuid, plaintext)
+                receiptHandler.applyInsideTxn(contactId, ackedUuid)
+                Result.ReceiptDecrypted(ackedUuid)
             }
             else -> throw InvalidFrame("unsupported frame.kind=${frame.kind} in DR8 path")
         }
@@ -201,49 +220,95 @@ class RatchetDecryptAndPersist(
     private fun handleDuplicate(
         contact: ContactEntity,
         frame: FrameCodec.DecodedFrame,
-        frameUuidHex: String,
+        received: ReceivedFrameEntity,
         peerFp: ByteArray,
         now: Long
     ): Result {
-        return when (frame.kind) {
-            FrameCodec.FRAME_KIND_DATA -> {
-                val contactId = contact.id
-                val outboxDao = db.pendingOutboundFrameDao()
-
-                // B1 — a RECEIPT acking this DATA is still queued: a burst duplicate.
-                // Pure no-op; do not load ratchet state, advance Ns, or insert.
-                if (outboxDao.existsPendingReceiptForAckedBlocking(contactId, frame.uuid)) {
-                    return Result.DuplicateData(frameUuidHex)
-                }
-
-                // Resend cap — bound lifetime re-emits for this message (§2.4).
-                val resends = db.messageDao().getReceiptResendsBlocking(frameUuidHex) ?: 0
-                if (resends >= OutboxMaintenance.RECEIPT_RESEND_CAP) {
-                    return Result.DuplicateData(frameUuidHex)
-                }
-
-                // B2 backstop — refuse a new RECEIPT past the per-contact cap.
-                if (outboxDao.countPendingReceiptsForContactBlocking(contactId)
-                    >= OutboxMaintenance.OUTBOX_RECEIPT_CAP_PER_CONTACT
-                ) {
-                    return Result.DuplicateData(frameUuidHex)
-                }
-
-                // Genuine retransmit recovery: re-enqueue exactly one RECEIPT,
-                // advance Ns once, and record the re-emit. Repairs the "DATA
-                // delivered, RECEIPT lost" window without re-advancing Nr.
-                val state = RatchetStatePersistence.loadRatchetState(contact, wrapMac)
-                val updated = enqueueReceiptInsideTxn(state, frame.uuid, contact, peerFp, now)
-                upsertContactBlocking(updated)
-                // Always updates exactly one row within this transaction: the message
-                // row was confirmed present by the dedup check upstream and cannot be
-                // deleted mid-txn. The count is intentionally discarded.
-                db.messageDao().incrementReceiptResendsBlocking(frameUuidHex)
-                Result.DuplicateData(frameUuidHex)
-            }
-            FrameCodec.FRAME_KIND_RECEIPT -> Result.DuplicateReceipt
+        when (frame.kind) {
+            FrameCodec.FRAME_KIND_RECEIPT -> return Result.DuplicateReceipt
+            FrameCodec.FRAME_KIND_DATA -> Unit
             else -> throw InvalidFrame("unsupported frame.kind=${frame.kind} in DR8 dedup path")
         }
+        val outboxDao = db.pendingOutboundFrameDao()
+
+        // B1 — a RECEIPT acking this DATA is still queued: a burst duplicate.
+        // Pure no-op; do not load ratchet state, advance Ns, or insert.
+        if (outboxDao.existsPendingReceiptForAckedBlocking(contact.id, frame.uuid)) return Result.DuplicateData
+
+        val state = RatchetStatePersistence.loadRatchetState(contact, wrapMac)
+        val openedAgain = openResealedCopy(state, contact.id, frame, now)
+
+        // A copy that opens was sealed anew by the peer, after a reset or a manual retry. It
+        // counts like a first delivery, or else its sender could never learn that we have the
+        // message once the receipts for earlier copies were used up. Nobody else can make one.
+        val resends = if (openedAgain) 0 else received.receipt_resends + 1
+
+        // B2 — the cap for repeats of one copy (§2.4), then the per-contact cap.
+        val mayAcknowledge = resends <= OutboxMaintenance.RECEIPT_RESEND_CAP &&
+            outboxDao.countPendingReceiptsForContactBlocking(contact.id) <
+            OutboxMaintenance.OUTBOX_RECEIPT_CAP_PER_CONTACT &&
+            state.dhrPub != null // after a reset, the higher side cannot send yet
+
+        if (mayAcknowledge) {
+            // Repairs "DATA delivered, RECEIPT lost" with exactly one new RECEIPT.
+            upsertContactBlocking(enqueueReceiptInsideTxn(state, frame.uuid, contact, peerFp, now))
+            db.receivedFrameDao().setReceiptResends(contact.id, frame.uuid, resends)
+        } else if (openedAgain) {
+            upsertContactBlocking(RatchetStatePersistence.saveRatchetState(contact, state, wrapMac))
+        }
+        if (openedAgain) {
+            if (belongsToCurrentSession(state, frame)) confirmResetReply(contact.id, now)
+            enforceSkippedCap(contact.id)
+        }
+        return Result.DuplicateData
+    }
+
+    /** False for a late frame of a session before the last reset, opened with a skipped key. */
+    private fun belongsToCurrentSession(state: RatchetState, frame: FrameCodec.DecodedFrame): Boolean =
+        state.dhrPub.contentEquals(frame.dhPub)
+
+    /**
+     * The peer sent DATA in the current session. If we accepted a reset, it has our reply:
+     * no need to repeat that, nor to keep the old prekey for another request.
+     */
+    private fun confirmResetReply(contactId: String, now: Long) {
+        db.pendingOutboundFrameDao().deleteResetRoleBlocking(contactId, PendingOutboundFrameEntity.RESET_ROLE_REPLY)
+        db.prekeyEpochDao().startPreviousExpiryBlocking(contactId, now + ResetReceive.PREVIOUS_TTL_MS)
+    }
+
+    /**
+     * After a reset the higher fingerprint answers a HELLO with one of its own, which
+     * confirms the reply of a peer that accepted our reset. The lower one never answers,
+     * so this cannot go back and forth. While we still wait for the reply, we cannot
+     * send; [ResetReceive] greets when it arrives.
+     */
+    private fun mustAnswerGreeting(contact: ContactEntity, plaintext: ByteArray, peerFp: ByteArray): Boolean =
+        MessagePayload.kindOf(plaintext) == MessagePayload.KIND_HELLO.toInt() &&
+            contact.reset_epoch > 0 && contact.expecting_ack == 0 &&
+            bytesToHex(ownFingerprint32) > bytesToHex(peerFp)
+
+    /**
+     * After a reset the sender encrypts an unconfirmed message again, with the same
+     * UUID. We may have it already, but this copy is new to the session: opening it
+     * advances [state], which the higher side needs before it can send at all.
+     *
+     * An identical repeat cannot be opened a second time. That is normal, not tampering.
+     */
+    private fun openResealedCopy(
+        state: RatchetState,
+        contactId: String,
+        frame: FrameCodec.DecodedFrame,
+        now: Long
+    ): Boolean = try {
+        val skippedStore = TxnSkippedKeyStore(db.skippedMessageKeyDao(), wrapMac, contactId, now)
+        Ratchet.decrypt(state, skippedStore, frame.dhPub, frame.pn, frame.n, frame.ciphertext, frame.aad)
+        true
+    } catch (_: RatchetCryptoFailure) {
+        false
+    } catch (_: SkipLimitExceeded) {
+        false
+    } catch (_: SessionNotReady) {
+        false
     }
 
     /**
@@ -295,7 +360,8 @@ class RatchetDecryptAndPersist(
                 frame_hmac = hmac,
                 created_at = now,
                 attempts = 0,
-                acked_uuid = ackedUuid
+                acked_uuid = ackedUuid,
+                session_epoch = contact.reset_epoch
             )
         )
         return RatchetStatePersistence.saveRatchetState(contact, state, wrapMac)
@@ -312,11 +378,6 @@ class RatchetDecryptAndPersist(
     }
 
     // ----- DB helpers (SupportSQLite-level so we stay inside the txn) -----
-
-    private fun isMessageInDb(uuidHex: String): Boolean =
-        db.openHelper.writableDatabase
-            .query("SELECT 1 FROM messages WHERE uuid = ? LIMIT 1", arrayOf(uuidHex))
-            .use { c -> c.moveToFirst() }
 
     private fun loadContactBlocking(contactId: String): ContactEntity =
         db.openHelper.writableDatabase
@@ -362,25 +423,6 @@ class RatchetDecryptAndPersist(
             arrayOf<Any>(c.id)
         )
         check(rows == 1) { "expected exactly one contact row updated, got $rows for id=${c.id}" }
-    }
-
-    private fun insertInboundMessageBlocking(m: MessageEntity) {
-        val raw = db.openHelper.writableDatabase
-        val vals = android.content.ContentValues().apply {
-            put("uuid", m.uuid); put("contactId", m.contactId)
-            put("direction", m.direction); put("state", m.state)
-            put("transport", m.transport.value)
-            put("encryptedFilePath", m.encryptedFilePath)
-            put("durationMs", m.durationMs)
-            put("deleteAfterMs", m.deleteAfterMs)
-            put("scheduledDeleteAt", m.scheduledDeleteAt)
-            put("transcription", m.transcription)
-            put("createdAt", m.createdAt)
-            put("sentAt", m.sentAt)
-            put("deliveredAt", m.deliveredAt)
-            put("delivery_state", m.delivery_state)
-        }
-        raw.insert("messages", android.database.sqlite.SQLiteDatabase.CONFLICT_ABORT, vals)
     }
 
     private fun bumpConsecutiveAeadFailuresOutsideTxn(contactId: String, now: Long) {

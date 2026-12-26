@@ -3,12 +3,17 @@ package com.voicedrop.storage
 import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.Query
+import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface MessageDao {
     @Insert
     suspend fun insert(message: MessageEntity)
+
+    /** For the ratchet transactions, which cannot call suspend functions. */
+    @Insert
+    fun insertBlocking(message: MessageEntity)
 
     @Query("UPDATE messages SET state = :state WHERE uuid = :uuid")
     suspend fun updateState(uuid: String, state: Int)
@@ -20,16 +25,17 @@ interface MessageDao {
     suspend fun updateStateDelivered(uuid: String, state: Int, deliveredAt: Long)
 
     /**
-     * DR11 §8.7 — RECEIPT clears the sender-side `delivery_state` from PENDING to DELIVERED.
-     * Idempotent: the `delivery_state = DELIVERY_PENDING` guard prevents a late / duplicate
-     * RECEIPT from overwriting a row that already gave up (terminal GAVE_UP). Blocking
-     * variant runs inside the [ReceiptInboundHandler] transaction with deleteByUuidBlocking.
+     * The peer confirmed that it received this message. That is the last word: it also
+     * corrects a message we had given up on. The earliest delivery time is kept.
      */
     @Query(
-        "UPDATE messages SET delivery_state = ${MessageEntity.DELIVERY_DELIVERED}, deliveredAt = :deliveredAt " +
-            "WHERE uuid = :uuid AND delivery_state = ${MessageEntity.DELIVERY_PENDING}"
+        "UPDATE messages SET delivery_state = ${MessageEntity.DELIVERY_DELIVERED}, " +
+            "deliveredAt = CASE WHEN deliveredAt = 0 THEN :deliveredAt ELSE deliveredAt END " +
+            "WHERE uuid = :uuid AND contactId = :contactId " +
+            "AND direction = ${MessageEntity.DIRECTION_OUTBOUND} " +
+            "AND delivery_state != ${MessageEntity.DELIVERY_DELIVERED}"
     )
-    fun markDeliveredBlocking(uuid: String, deliveredAt: Long): Int
+    fun markDeliveredBlocking(uuid: String, contactId: String, deliveredAt: Long): Int
 
     /**
      * DR11 §8.6 — outbox give-up path for DATA marks the sender-side message as
@@ -42,38 +48,34 @@ interface MessageDao {
     )
     fun markGaveUpBlocking(uuid: String): Int
 
+    /** The relay refused the frame for its size. */
+    @Query(
+        "UPDATE messages SET delivery_state = ${MessageEntity.DELIVERY_TOO_LARGE} " +
+            "WHERE uuid = :uuid AND delivery_state = ${MessageEntity.DELIVERY_PENDING}"
+    )
+    fun markTooLargeBlocking(uuid: String): Int
+
+    /** [com.voicedrop.ui.ManualRetry] queued the message again; show it as sending, as at first send. */
+    @Query(
+        "UPDATE messages SET state = ${MessageEntity.STATE_SENT}, " +
+            "delivery_state = ${MessageEntity.DELIVERY_PENDING} WHERE uuid = :uuid"
+    )
+    fun markSendingBlocking(uuid: String): Int
+
     /**
-     * Played-receipt (spec `16-played-receipt.md` §2) — flips a delivered outbound
-     * row to `STATE_PLAYED` when a `KIND_PLAYED` frame arrives from the recipient.
-     * Guards:
-     *   - `direction = DIRECTION_OUTBOUND` blocks accidental writes to inbound rows.
-     *   - `contactId = :contactId` blocks cross-contact spoof (paired contact A flipping
-     *     a message addressed to paired contact B).
-     *   - `state IN (STATE_SENT, STATE_DELIVERED)` accepts the racy "PLAYED before
-     *     our own RECEIPT" path and rejects `DELETED`/`UNDELIVERABLE` terminal states
-     *     and idempotent `PLAYED → PLAYED` no-ops.
-     * Blocking variant runs inside the [PlayedInboundHandler] transaction.
+     * Played-receipt (spec `16-played-receipt.md` §2). The guards keep a peer from
+     * changing inbound rows, messages sent to someone else, or a deleted or never sent
+     * message. A played message was delivered, so its delivery is settled here too.
      */
     @Query(
-        "UPDATE messages SET state = ${MessageEntity.STATE_PLAYED} " +
+        "UPDATE messages SET state = ${MessageEntity.STATE_PLAYED}, " +
+            "delivery_state = ${MessageEntity.DELIVERY_DELIVERED}, " +
+            "deliveredAt = CASE WHEN deliveredAt = 0 THEN :playedAt ELSE deliveredAt END " +
             "WHERE uuid = :uuid AND contactId = :contactId " +
             "AND direction = ${MessageEntity.DIRECTION_OUTBOUND} " +
             "AND state IN (${MessageEntity.STATE_SENT}, ${MessageEntity.STATE_DELIVERED})"
     )
-    fun markPlayedBlocking(uuid: String, contactId: String): Int
-
-    /**
-     * Backfill `deliveredAt` for the `SENT → PLAYED` race case (PLAYED arrived
-     * before our own wire-RECEIPT for the corresponding VOICE). Only writes if
-     * `deliveredAt = 0` so a legitimate prior RECEIPT timestamp is preserved.
-     * Blocking variant runs inside the same [PlayedInboundHandler] transaction.
-     */
-    @Query(
-        "UPDATE messages SET deliveredAt = :deliveredAt " +
-            "WHERE uuid = :uuid AND direction = ${MessageEntity.DIRECTION_OUTBOUND} " +
-            "AND deliveredAt = 0"
-    )
-    fun backfillDeliveredAtBlocking(uuid: String, deliveredAt: Long): Int
+    fun markPlayedBlocking(uuid: String, contactId: String, playedAt: Long): Int
 
     @Query("UPDATE messages SET transcription = :transcription WHERE uuid = :uuid")
     suspend fun updateTranscription(uuid: String, transcription: String)
@@ -87,11 +89,14 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE scheduledDeleteAt > 0 AND scheduledDeleteAt <= :now AND state != ${MessageEntity.STATE_DELETED}")
     suspend fun getScheduledDeletes(now: Long): List<MessageEntity>
 
-    @Query("UPDATE messages SET state = ${MessageEntity.STATE_DELETED}, encryptedFilePath = NULL WHERE uuid = :uuid")
-    suspend fun markDeleted(uuid: String)
-
     @Query("SELECT * FROM messages WHERE state = ${MessageEntity.STATE_OUTBOX} AND createdAt < :olderThanMs")
     suspend fun getExpiredOutbox(olderThanMs: Long): List<MessageEntity>
+
+    @Query("SELECT * FROM messages WHERE uuid = :uuid")
+    fun getByUuidBlocking(uuid: String): MessageEntity?
+
+    @Query("SELECT EXISTS(SELECT 1 FROM messages WHERE uuid = :uuid)")
+    fun existsBlocking(uuid: String): Boolean
 
     @Query("SELECT * FROM messages WHERE uuid = :uuid")
     suspend fun getByUuid(uuid: String): MessageEntity?
@@ -102,8 +107,32 @@ interface MessageDao {
     @Query("SELECT COUNT(*) FROM messages WHERE encryptedFilePath = :path")
     suspend fun countByEncryptedFilePath(path: String): Int
 
+    /** Restricted to [contactId]: a contact may only name messages of their own conversation. */
+    @Query("SELECT * FROM messages WHERE contactId = :contactId AND uuid IN (:messageIds)")
+    fun findInConversationBlocking(contactId: String, messageIds: List<String>): List<MessageEntity>
+
+    @Query("SELECT COUNT(*) FROM messages WHERE encryptedFilePath = :path")
+    fun countByEncryptedFilePathBlocking(path: String): Int
+
     @Query("DELETE FROM messages WHERE uuid = :uuid")
     suspend fun deleteByUuid(uuid: String): Int
+
+    @Query("DELETE FROM messages WHERE uuid = :uuid")
+    fun deleteByUuidBlocking(uuid: String): Int
+
+    /**
+     * Deletes [uuid] and, in the same transaction, counts what is left at [path] — so
+     * two concurrent deletes of rows sharing one file can never both see "nothing left"
+     * and both wipe it (or both see "something left" and neither does): SQLite's writer
+     * lock serializes the two transactions, so whichever runs second always sees the
+     * first one's delete already applied. -1 means this call deleted nothing (someone
+     * else already removed [uuid]) — the caller must not touch the file on its account.
+     */
+    @Transaction
+    suspend fun deleteAndCountRemaining(uuid: String, path: String?): Int {
+        if (deleteByUuid(uuid) == 0) return -1
+        return if (path == null) 0 else countByEncryptedFilePath(path)
+    }
 
     /**
      * §D — lazy backfill of cached waveform peaks on first playback. The
@@ -112,17 +141,4 @@ interface MessageDao {
      */
     @Query("UPDATE messages SET waveformPeaks = :peaks WHERE uuid = :uuid AND waveformPeaks IS NULL")
     suspend fun updateWaveformPeaks(uuid: String, peaks: ByteArray): Int
-
-    /**
-     * Finding #2 resend cap — read the per-message re-emit count (blocking, in-txn).
-     * Returns null only when no `messages` row with [uuid] exists; the column itself
-     * is NOT NULL DEFAULT 0. Callers on the dedup path treat the message as having
-     * zero re-emits when absent (`?: 0`).
-     */
-    @Query("SELECT receipt_resends FROM messages WHERE uuid = :uuid")
-    fun getReceiptResendsBlocking(uuid: String): Int?
-
-    /** Finding #2 resend cap — increment the per-message re-emit count; returns rows updated. */
-    @Query("UPDATE messages SET receipt_resends = receipt_resends + 1 WHERE uuid = :uuid")
-    fun incrementReceiptResendsBlocking(uuid: String): Int
 }

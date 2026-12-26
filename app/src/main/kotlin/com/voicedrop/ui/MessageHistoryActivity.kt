@@ -9,6 +9,7 @@ import android.view.MenuItem
 import android.view.View
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.PopupMenu
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.LinearLayoutManager
@@ -19,9 +20,12 @@ import com.google.crypto.tink.subtle.X25519
 import com.voicedrop.R
 import com.voicedrop.audio.PeakExtractor
 import com.voicedrop.audio.VoiceMessageShare
+import com.voicedrop.crypto.AeadFailureSoftPrompt
 import com.voicedrop.crypto.Bootstrap
 import com.voicedrop.crypto.KeyManager
 import com.voicedrop.crypto.ResetReceive
+import com.voicedrop.network.MessageDeletion
+import com.voicedrop.notification.NotificationHelper
 import com.voicedrop.service.PermissionActivity
 import com.voicedrop.service.ServiceState
 import com.voicedrop.service.VoiceDropService
@@ -51,6 +55,12 @@ class MessageHistoryActivity : AppCompatActivity() {
     // which is Main-confined, so no synchronisation required.
     private var cachedMyIdPub: ByteArray? = null
 
+    private lateinit var resetRecoveryBanner: ResetRecoveryBanner
+
+    // Guards showResetSessionConfirm against stacking a second dialog — see
+    // maybeOpenResetConfirmFromIntent.
+    private var resetSessionConfirmDialog: AlertDialog? = null
+
     // Visible-window waveform backfill for legacy rows (peaks null). A single
     // worker drains [peakRequests] serially so we never thrash CPU even when the
     // user scrolls fast through a long history. Inflight uuids dedupe enqueues
@@ -79,20 +89,19 @@ class MessageHistoryActivity : AppCompatActivity() {
         supportActionBar?.setDisplayHomeAsUpEnabled(true)
         toolbar.setNavigationOnClickListener { finish() }
 
-        adapter = MessageAdapter { message ->
-            scope.launch {
-                val file = VoiceMessageShare.prepare(this@MessageHistoryActivity, message.uuid)
-                if (file == null) {
-                    Toast.makeText(
-                        this@MessageHistoryActivity,
-                        R.string.share_unavailable,
-                        Toast.LENGTH_SHORT
-                    ).show()
-                } else {
-                    VoiceMessageShare.share(this@MessageHistoryActivity, file)
+        adapter = MessageAdapter(
+            onMenuRequest = ::showMessageMenu,
+            onRetryRequest = { message ->
+                scope.launch {
+                    val queued = withContext(Dispatchers.IO) {
+                        ManualRetry.retry(AppDatabase.getInstance(this@MessageHistoryActivity), message.uuid)
+                    }
+                    if (queued) {
+                        startForegroundService(VoiceDropService.flushOutboxIntent(this@MessageHistoryActivity))
+                    }
                 }
-            }
-        }
+            },
+        )
 
         val recyclerView = findViewById<RecyclerView>(R.id.recycler_messages)
         val layoutManager = LinearLayoutManager(this).apply { stackFromEnd = true }
@@ -127,11 +136,13 @@ class MessageHistoryActivity : AppCompatActivity() {
                 } else {
                     emptyState.visibility = View.GONE
                     recyclerView.visibility = View.VISIBLE
+                    // After a deletion the user stays where they are.
+                    val isShorter = messages.size < adapter.itemCount
                     adapter.submitList(messages) {
                         // Layout has settled — visible positions are now real.
                         scanVisibleForPeakBackfill(layoutManager)
                     }
-                    recyclerView.scrollToPosition(messages.size - 1)
+                    if (!isShorter) recyclerView.scrollToPosition(messages.size - 1)
                 }
             }
         }
@@ -154,12 +165,7 @@ class MessageHistoryActivity : AppCompatActivity() {
         val gestureDetector = RecordGestureDetector(
             view = fab,
             onStart = { startRecording() },
-            onStop = {
-                // Mirrors the legacy tap-stop path: in-chat FAB only stops if WE are
-                // the active-recording target. The "recording for someone else" snackbar
-                // remains in onRecordToggle; we still dispatch through it for that branch.
-                onRecordToggle(fab)
-            },
+            onStop = { stopRecording(fab) },
             onCancel = {
                 startForegroundService(VoiceDropService.recordCancelIntent(this))
                 slideTrack.visibility = View.GONE
@@ -192,6 +198,49 @@ class MessageHistoryActivity : AppCompatActivity() {
 
         val playbackBannerRoot = findViewById<View>(R.id.banner_playback)
         PlaybackBanner(playbackBannerRoot, repository, scope).bind()
+
+        resetRecoveryBanner = ResetRecoveryBanner(
+            rootView = findViewById(R.id.banner_reset_recovery),
+            repository = repository,
+            outboxDao = db.pendingOutboundFrameDao(),
+            contactId = contactId,
+            scope = scope,
+            onRepair = ::showRepairConfirm,
+        )
+
+        // Not when Android restores the screen: it may hand over the original intent again.
+        if (savedInstanceState == null) maybeOpenResetConfirmFromIntent(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        resetRecoveryBanner.start()
+    }
+
+    override fun onStop() {
+        resetRecoveryBanner.stop()
+        super.onStop()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        maybeOpenResetConfirmFromIntent(intent)
+    }
+
+    /**
+     * The contact-list AEAD banner opens this screen with [EXTRA_OPEN_RESET_CONFIRM] to
+     * pre-open "Reset secure session" (§5 "Controls"). Consumed here, from whichever
+     * intent is current, so a later rotation or a plain return to this screen never
+     * re-shows it. [FLAG_ACTIVITY_SINGLE_TOP] on the caller's side plus
+     * [showResetSessionConfirm]'s own already-showing guard means repeated taps neither
+     * stack a second screen nor a second dialog.
+     */
+    private fun maybeOpenResetConfirmFromIntent(intent: Intent) {
+        if (intent.getBooleanExtra(EXTRA_OPEN_RESET_CONFIRM, false)) {
+            intent.removeExtra(EXTRA_OPEN_RESET_CONFIRM)
+            showResetSessionConfirm()
+        }
     }
 
     /**
@@ -244,37 +293,34 @@ class MessageHistoryActivity : AppCompatActivity() {
     }
 
     /**
-     * §B — FAB tap. Three states:
-     *   - IDLE: start recording for this contact (after a mic-permission check —
-     *     in practice always granted by the time the user reaches this screen,
-     *     but we still gate to match the widget's pattern and survive a revoke).
-     *   - RECORDING this contact: stop.
-     *   - RECORDING a different contact: refuse via Snackbar; the user is in the
-     *     wrong room for that "stop" tap.
+     * Stops the recording for this contact. Never starts one: the recording may have ended
+     * by itself at the length limit, and then the service has nothing to stop. It is asked
+     * even when [ServiceState] shows no recording, because ours may still be starting.
+     *
+     * A recording for a different contact goes on; the user is in the wrong room for that.
      */
-    private fun onRecordToggle(fab: FloatingActionButton) {
+    private fun stopRecording(fab: FloatingActionButton) {
         val state = ServiceState.recordingState.value
-        when {
-            state.state == ServiceState.State.IDLE -> startRecording()
-            state.state == ServiceState.State.RECORDING &&
-                state.activeContactIds.contains(contactId) -> {
-                startForegroundService(VoiceDropService.recordStopIntent(this))
-            }
-            state.state == ServiceState.State.RECORDING -> {
-                val otherId = state.activeContactIds.firstOrNull()
-                scope.launch {
-                    val otherName = otherId?.let { repository.getContact(it)?.name } ?: ""
-                    Snackbar.make(
-                        fab,
-                        getString(R.string.recording_other_contact, otherName),
-                        Snackbar.LENGTH_LONG
-                    ).show()
-                }
-            }
-            else -> { /* SENDING: ignore — short-lived */ }
+        val recordsSomeoneElse = state.state == ServiceState.State.RECORDING && contactId !in state.activeContactIds
+        if (!recordsSomeoneElse) {
+            startForegroundService(VoiceDropService.recordStopIntent(this))
+            return
+        }
+        val otherId = state.activeContactIds.firstOrNull()
+        scope.launch {
+            val otherName = otherId?.let { repository.getContact(it)?.name } ?: ""
+            Snackbar.make(
+                fab,
+                getString(R.string.recording_other_contact, otherName),
+                Snackbar.LENGTH_LONG
+            ).show()
         }
     }
 
+    /**
+     * After a mic-permission check — in practice always granted by the time the user reaches
+     * this screen, but we still gate to match the widget's pattern and survive a revoke.
+     */
     private fun startRecording() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
@@ -341,11 +387,14 @@ class MessageHistoryActivity : AppCompatActivity() {
 
     /**
      * DR17.5 W5 — "Reset secure session" affordance. Atomically wipes the ratchet
-     * and enqueues an outbound RESET; [ResetRetransmitJob] (running in the service)
-     * resumes the retransmit schedule via the connectivity callback / next replay.
+     * and enqueues an outbound RESET, which the outbox (running in the service) sends
+     * until the peer answers.
      */
     private fun showResetSessionConfirm() {
-        AlertDialog.Builder(this)
+        // A second tap (e.g. via EXTRA_OPEN_RESET_CONFIRM while this one is still up)
+        // must not stack a second dialog on top of it.
+        if (resetSessionConfirmDialog?.isShowing == true) return
+        resetSessionConfirmDialog = AlertDialog.Builder(this)
             .setTitle(R.string.reset_secure_session)
             .setMessage(R.string.reset_secure_session_description)
             .setPositiveButton(R.string.reset_secure_session) { _, _ -> runManualReset() }
@@ -413,7 +462,13 @@ class MessageHistoryActivity : AppCompatActivity() {
                         }
                     }
                 )
-                resetReceive.manualResetInitiate(contactId)
+                val result = resetReceive.manualResetInitiate(contactId)
+                if (result == ResetReceive.Outcome.InitiatedReset) {
+                    // Otherwise the AEAD soft-prompt banner (dr14 §6.4) would come right
+                    // back: a reset does not itself clear consecutive_aead_failures.
+                    AeadFailureSoftPrompt(db).dismiss(contactId)
+                }
+                result
             }
             val msg = when (outcome) {
                 ResetReceive.Outcome.InitiatedReset -> R.string.reset_initiated
@@ -427,6 +482,49 @@ class MessageHistoryActivity : AppCompatActivity() {
             Toast.makeText(this@MessageHistoryActivity, msg, Toast.LENGTH_LONG).show()
             // Kick the outbox to send the RESET frame immediately.
             startForegroundService(VoiceDropService.flushOutboxIntent(this@MessageHistoryActivity))
+        }
+    }
+
+    private fun showMessageMenu(anchor: View, message: MessageEntity, canShare: Boolean) {
+        PopupMenu(this, anchor).apply {
+            if (canShare) menu.add(R.string.message_menu_share).setOnMenuItemClickListener { share(message); true }
+            menu.add(R.string.message_menu_delete).setOnMenuItemClickListener { showDeleteConfirm(message); true }
+        }.show()
+    }
+
+    private fun share(message: MessageEntity) {
+        scope.launch {
+            val file = VoiceMessageShare.prepare(this@MessageHistoryActivity, message.uuid)
+            if (file == null) {
+                Toast.makeText(
+                    this@MessageHistoryActivity,
+                    R.string.share_unavailable,
+                    Toast.LENGTH_SHORT
+                ).show()
+            } else {
+                VoiceMessageShare.share(this@MessageHistoryActivity, file)
+            }
+        }
+    }
+
+    private fun showDeleteConfirm(message: MessageEntity) {
+        AlertDialog.Builder(this)
+            .setTitle(R.string.delete_message_title)
+            .setMessage(R.string.delete_message_description)
+            .setPositiveButton(R.string.delete) { _, _ -> deleteOnBothPhones(message) }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun deleteOnBothPhones(message: MessageEntity) {
+        scope.launch {
+            if (ServiceState.playingUuid.value == message.uuid) {
+                startForegroundService(VoiceDropService.stopPlayIntent(this@MessageHistoryActivity))
+            }
+            NotificationHelper(this@MessageHistoryActivity).cancelNotification(message.uuid.hashCode())
+            if (MessageDeletion.deleteOnBothPhones(AppDatabase.getInstance(this@MessageHistoryActivity), message.uuid)) {
+                startForegroundService(VoiceDropService.flushOutboxIntent(this@MessageHistoryActivity))
+            }
         }
     }
 
@@ -468,7 +566,7 @@ class MessageHistoryActivity : AppCompatActivity() {
                 .setSingleChoiceItems(labels, currentIndex) { dialog, which ->
                     val selected = options[which]
                     scope.launch {
-                        repository.upsertContact(contact.copy(autoDeleteAfterMs = selected))
+                        repository.updateAutoDelete(contactId, selected)
                     }
                     dialog.dismiss()
                 }
@@ -498,6 +596,8 @@ class MessageHistoryActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_CONTACT_ID = "contact_id"
         const val EXTRA_CONTACT_NAME = "contact_name"
+        /** Set by the contact-list AEAD banner to pre-open "Reset secure session". */
+        const val EXTRA_OPEN_RESET_CONFIRM = "open_reset_confirm"
 
         private val AUTO_DELETE_OPTIONS = longArrayOf(
             0L,

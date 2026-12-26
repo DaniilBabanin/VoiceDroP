@@ -10,9 +10,10 @@ import android.net.Uri
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import com.voicedrop.R
+import com.voicedrop.service.VoiceDropService
 import com.voicedrop.storage.ContactEntity
 
-class NotificationHelper(private val context: Context) {
+class NotificationHelper(private val context: Context) : IncomingNotifier {
 
     private val notificationManager = NotificationManagerCompat.from(context)
 
@@ -100,7 +101,7 @@ class NotificationHelper(private val context: Context) {
             .setContentText("Voice message ($duration)")
             .addAction(R.drawable.ic_tile_idle, "▶ Play", playIntent)
             .addAction(R.drawable.ic_tile_idle, "↗ Share", shareIntent)
-            .addAction(R.drawable.ic_tile_idle, "🗑 Delete", deleteIntent)
+            .addAction(R.drawable.ic_tile_idle, context.getString(R.string.notification_action_delete), deleteIntent)
             .setAutoCancel(false)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
@@ -119,11 +120,26 @@ class NotificationHelper(private val context: Context) {
     }
 
     fun buildRecordingNotification(contactName: String, startTimeMillis: Long): Notification {
+        // Stop and send goes straight to the running foreground service, the
+        // same intent the in-chat stop tap uses; RecordingController already
+        // no-ops a stop/cancel that arrives after the recording ended.
+        val stopAndSendIntent = PendingIntent.getForegroundService(
+            context,
+            REQUEST_CODE_RECORD_STOP,
+            VoiceDropService.recordStopIntent(context),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val cancelIntent = PendingIntent.getForegroundService(
+            context,
+            REQUEST_CODE_RECORD_CANCEL,
+            VoiceDropService.recordCancelIntent(context),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
         // Lockscreen shows only the redacted public version — the "recording"
         // fact stays glanceable but the recipient name is keyguard-gated.
         val publicVersion = NotificationCompat.Builder(context, CHANNEL_RECORDING)
             .setSmallIcon(R.drawable.ic_tile_recording)
-            .setContentTitle("🔴 Recording — tap to stop")
+            .setContentTitle("🔴 Recording")
             .setOngoing(true)
             .setWhen(startTimeMillis)
             .setShowWhen(true)
@@ -132,7 +148,7 @@ class NotificationHelper(private val context: Context) {
             .build()
         return NotificationCompat.Builder(context, CHANNEL_RECORDING)
             .setSmallIcon(R.drawable.ic_tile_recording)
-            .setContentTitle("🔴 Recording — tap to stop")
+            .setContentTitle("🔴 Recording")
             .setContentText("To: $contactName")
             .setOngoing(true)
             .setWhen(startTimeMillis)
@@ -141,6 +157,8 @@ class NotificationHelper(private val context: Context) {
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPublicVersion(publicVersion)
+            .addAction(R.drawable.ic_tile_idle, "Stop and send", stopAndSendIntent)
+            .addAction(R.drawable.ic_tile_idle, "Cancel", cancelIntent)
             .build()
     }
 
@@ -184,7 +202,7 @@ class NotificationHelper(private val context: Context) {
         } catch (_: SecurityException) {}
     }
 
-    fun notifyIncoming(contact: ContactEntity, uuid: String, durationMs: Int) {
+    override fun notifyIncoming(contact: ContactEntity, uuid: String, durationMs: Int) {
         // When the app is in the foreground the contact-list row updates (unread badge)
         // and the chat bubble appears in-place — no need to also pop a heads-up.
         if (ForegroundTracker.isAppInForeground) return
@@ -194,12 +212,14 @@ class NotificationHelper(private val context: Context) {
         } catch (_: SecurityException) {}
     }
 
-    fun cancelNotification(notifId: Int) {
+    override fun cancelNotification(notifId: Int) {
         notificationManager.cancel(notifId)
     }
 
     companion object {
         const val CHANNEL_MESSAGES = "voicedrop_messages"
         const val CHANNEL_RECORDING = "voicedrop_recording"
+        private const val REQUEST_CODE_RECORD_STOP = 2000
+        private const val REQUEST_CODE_RECORD_CANCEL = 2001
     }
 }

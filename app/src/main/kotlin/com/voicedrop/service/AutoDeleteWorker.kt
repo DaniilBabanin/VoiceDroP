@@ -9,6 +9,7 @@ import androidx.work.WorkerParameters
 import com.voicedrop.notification.NotificationHelper
 import com.voicedrop.storage.AppDatabase
 import com.voicedrop.storage.MessageRepository
+import com.voicedrop.storage.ReceivedFrameEntity
 import java.io.File
 import java.util.concurrent.TimeUnit
 
@@ -23,6 +24,7 @@ class AutoDeleteWorker(context: Context, params: WorkerParameters) :
         processAutoDeletes(repository, notificationHelper)
         sweepShareCache()
         sweepOrphanOpusBlobs(repository)
+        db.receivedFrameDao().deleteOlderThan(System.currentTimeMillis() - ReceivedFrameEntity.RETENTION_MS)
 
         return Result.success()
     }
@@ -34,9 +36,9 @@ class AutoDeleteWorker(context: Context, params: WorkerParameters) :
         val now = System.currentTimeMillis()
         val scheduled = repository.getScheduledDeletes(now)
         for (message in scheduled) {
-            // Refcount-aware: shared fan-out blobs are preserved until the
-            // last recipient's row is deleted.
-            repository.markDeletedWithBlobRefcount(message)
+            // Removes the row outright, no soft-deleted placeholder. Refcount-aware:
+            // shared fan-out blobs are preserved until the last recipient's row is deleted.
+            repository.deleteMessageWithBlobCleanup(message)
             notificationHelper.cancelNotification(message.uuid.hashCode())
         }
     }

@@ -17,5 +17,7 @@ data class ContactRowMeta(
     val lastMessageDirection: Int?,
     val lastMessageState: Int?,
     val lastMessageDurationMs: Int?,
+    /** Needed to tell SENT from DELIVERED-but-not-played; `lastMessageState` alone can't. */
+    val lastMessageDeliveryState: Int?,
     val unreadCount: Int,
 )

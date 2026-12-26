@@ -17,6 +17,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.BeforeClass
@@ -283,11 +284,11 @@ class Pcs_E2eTest {
         val activeAfterFirst = bob.db.prekeyEpochDao().byStatus(bob.contactId, PrekeyEpochEntity.STATUS_ACTIVE)
         assertNotNull("Bob previous row must exist after first processing", prevAfterFirst)
         assertNotNull("Bob active row must exist after first processing", activeAfterFirst)
-        assertNotNull("previous.expires_at must be set (Case A: row is alive)", prevAfterFirst!!.expires_at)
+        assertNull("previous must not expire before Alice uses the new session", prevAfterFirst!!.expires_at)
         val prevEpoch = prevAfterFirst.epoch
         val activeEpoch = activeAfterFirst!!.epoch
 
-        // Case A: replay Alice's same ack=0 — previous row is still alive (non-expired TTL=10min).
+        // Case A: replay Alice's same ack=0 — previous row is still alive.
         // Bob is now on active(1); active AEAD fails; previous fallback must succeed → Reacked.
         val retransmitOutcome = bob.recv.onResetFrame(bob.contactId, aliceAck0Decoded)
         assertEquals("Case A: retransmit must Reack via previous fallback",
@@ -324,7 +325,7 @@ class Pcs_E2eTest {
         val aliceAck0Wire = extractResetWireFromOutbox(alice.db, alice.contactId, km)
         val aliceAck0Decoded = (FrameCodec.decode(aliceAck0Wire) as FrameCodec.DecodeResult.Ok).frame
 
-        // Bob processes Alice's ack=0 → FreshReset, active(0)→previous(0) (TTL=10min).
+        // Bob processes Alice's ack=0 → FreshReset, active(0)→previous(0).
         val firstOutcome = bob.recv.onResetFrame(bob.contactId, aliceAck0Decoded)
         assertEquals(ResetReceive.Outcome.FreshReset, firstOutcome)
 

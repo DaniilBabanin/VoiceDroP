@@ -98,6 +98,24 @@ jobs:
             -Pandroid.injected.signing.key.password="voicedrop" \
             --stacktrace
 
+      # Whole-file SHA-256 of the signed APK and AAB, in the format
+      # `sha256sum -c` accepts. This — not the signing certificate, which is
+      # deliberately public (see README) — is the integrity check a user
+      # actually relies on after downloading a release.
+      - name: Compute release checksums
+        id: checksums
+        run: |
+          set -euo pipefail
+          CHECKSUMS=$(tools/release/checksums.sh \
+            app/build/outputs/apk/release/app-release.apk \
+            app/build/outputs/bundle/release/app-release.aab)
+          echo "$CHECKSUMS"
+          {
+            echo "checksums<<EOF_CHECKSUMS"
+            echo "$CHECKSUMS"
+            echo "EOF_CHECKSUMS"
+          } >> "$GITHUB_OUTPUT"
+
       # DR19 §12.3 (interim) — emit dex SHA-256 witnesses for the signed APK.
       # Full reproducible-build enforcement is deferred (see
       # tools/release/DR19-FOLLOWUPS.md §12.3); until then these hashes let an
@@ -135,9 +153,28 @@ jobs:
           generate_release_notes: true
           append_body: true
           body: |
+            ### Verify your download
+
+            The signing keystore is public (see README), so a valid signature does
+            **not** prove who built this file — anyone holding that keystore can
+            produce one. What identifies the build this repository actually
+            published is the SHA-256 of the files on this release page:
+
+            ```
+            ${{ steps.checksums.outputs.checksums }}
+            ```
+
+            Save that block as `app-release.sha256` next to the downloaded files and
+            run `sha256sum --ignore-missing -c app-release.sha256`. You can also
+            build and sign this app yourself from source; the build is not yet
+            verified reproducible, so your own build isn't guaranteed to match
+            these hashes byte-for-byte even when untampered.
+
             ### Build integrity (DR19 §12.3)
 
-            Signing-cert SHA-256 (pinned in `tools/release/expected-signing-cert.sha256`):
+            Signing-cert SHA-256 (pinned in `tools/release/expected-signing-cert.sha256`)
+            — this only shows CI used the expected, publicly-known signing key; it is
+            not proof of authenticity either:
 
             ```
             178eda83348f801bfc6a1e231758002936f9e71b2148a7210d25d98512db175f

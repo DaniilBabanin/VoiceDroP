@@ -31,8 +31,8 @@ data class MessageEntity(
     val sentAt: Long,
     val deliveredAt: Long,
     // DR3: sender-side ratchet delivery state. Receiver rows skip this entirely (always 0).
-    // Transitions: 0 PENDING -> 1 DELIVERED on matching RECEIPT (dr11);
-    //              0 PENDING -> 2 GAVE_UP on outbox give-up. Terminal once non-zero.
+    // Transitions: 0 PENDING -> 2 GAVE_UP on outbox give-up;
+    //              any -> 1 DELIVERED once the peer confirms (RECEIPT or PLAYED). Final.
     val delivery_state: Int = DELIVERY_PENDING,
     // §D — cached waveform peaks for the playback bar. Lazily backfilled on first
     // playback via MessageDao.updateWaveformPeaks; null for messages predating
@@ -41,15 +41,9 @@ data class MessageEntity(
     // by audio/PeakAccumulator (added in Phase B).
     val waveformPeaks: ByteArray? = null,
     /**
-     * Finding #2 / resend cap: count of RECEIPT *re-emits* for this inbound
-     * message after the original (incremented only on the duplicate-DATA
-     * recovery path). Bounds the patient-replay Ns drip — see
-     * RatchetDecryptAndPersist.handleDuplicate. 0 for outbound rows.
-     *
-     * `@ColumnInfo(defaultValue = "0")` gives the column a SQL-level default so
-     * the generated `CREATE TABLE` matches Migration_6_7's `DEFAULT 0` AND so the
-     * raw `ContentValues` message insert in RatchetEncryptAndSend (which does not
-     * enumerate this column) satisfies the NOT NULL constraint on fresh DBs.
+     * Unused since version 8, which counts in [ReceivedFrameEntity.receipt_resends]
+     * because not every frame has a message row. Kept because SQLite on old Android
+     * versions cannot drop a column without rebuilding the table.
      */
     @ColumnInfo(defaultValue = "0")
     val receipt_resends: Int = 0
@@ -81,5 +75,7 @@ data class MessageEntity(
         const val DELIVERY_PENDING = 0
         const val DELIVERY_DELIVERED = 1
         const val DELIVERY_GAVE_UP = 2
+        /** Too big for the relay. Sending it again cannot help. */
+        const val DELIVERY_TOO_LARGE = 3
     }
 }

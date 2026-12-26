@@ -38,6 +38,7 @@ import com.voicedrop.storage.AppDatabase
 import com.voicedrop.storage.ContactEntity
 import com.voicedrop.storage.MessageRepository
 import com.voicedrop.storage.PrekeyEpochEntity
+import com.voicedrop.storage.keepingUserSettingsOf
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -590,7 +591,7 @@ class QrPairActivity : AppCompatActivity() {
         // prekey_epochs.active row, and ResetReceive.loadActivePrekeySS would
         // hard-error on every subsequent RESET with no UI affordance to recover.
         db.withTransaction {
-            repository.upsertContact(contact)
+            repository.upsertContact(contact.keepingUserSettingsOf(repository.getContact(contact.id)))
             val prekeyRowId = PrekeyEpochEntity.rowIdFor(contact.id, epoch = 0)
             val (privW, privH) = keyManager.wrapAndMac(
                 PrekeyEpochEntity.COL_MY_PRIV, prekeyRowId, myPrekey.priv

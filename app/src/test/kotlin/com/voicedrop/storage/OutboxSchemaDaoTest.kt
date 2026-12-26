@@ -101,30 +101,17 @@ class OutboxSchemaDaoTest {
     }
 
     @Test
-    fun receiptResends_defaultsZero_andIncrements() = runBlocking {
+    fun ledger_keepsRecentFrames_andDropsOldOnes() = runBlocking {
         seedContact("c1")
-        val mdao = db.messageDao()
-        mdao.insert(
-            MessageEntity(
-                uuid = "msg-1",
-                contactId = "c1",
-                direction = MessageEntity.DIRECTION_INBOUND,
-                state = MessageEntity.STATE_DELIVERED,
-                transport = TransportType.UNKNOWN,
-                encryptedFilePath = null,
-                durationMs = 0,
-                deleteAfterMs = 0L,
-                scheduledDeleteAt = 0L,
-                transcription = null,
-                createdAt = 0L,
-                sentAt = 0L,
-                deliveredAt = 0L
-            )
-        )
-        assertEquals(0, mdao.getReceiptResendsBlocking("msg-1"))
-        assertEquals(1, mdao.incrementReceiptResendsBlocking("msg-1"))
-        assertEquals(1, mdao.getReceiptResendsBlocking("msg-1"))
-        mdao.incrementReceiptResendsBlocking("msg-1")
-        assertEquals(2, mdao.getReceiptResendsBlocking("msg-1"))
+        val dao = db.receivedFrameDao()
+        val old = ByteArray(16) { 0x01 }
+        val recent = ByteArray(16) { 0x02 }
+        dao.insert(ReceivedFrameEntity("c1", old, received_at = 999L))
+        dao.insert(ReceivedFrameEntity("c1", recent, received_at = 1_000L))
+
+        assertEquals(1, dao.deleteOlderThan(1_000L))
+
+        assertEquals(null, dao.find("c1", old))
+        assertEquals(1_000L, dao.find("c1", recent)!!.received_at)
     }
 }

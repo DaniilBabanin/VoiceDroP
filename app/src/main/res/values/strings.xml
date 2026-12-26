@@ -29,8 +29,10 @@
     <string name="verification_with_peer_title">Verify pairing with %1$s</string>
     <string name="qr_pair_helper_text">Have the other device scan this code. Then switch to “Scan” and read their code to compare verification emojis.</string>
     <string name="cancel">Cancel</string>
-    <string name="connection_ok">Server reachable</string>
-    <string name="connection_failed">Connection failed — server not reachable</string>
+    <string name="connection_ok">Worker reachable</string>
+    <string name="connection_failed">Could not reach that address — check the URL and your connection</string>
+    <string name="connection_failed_wrong_path">No signaling route at that path — the URL should end in /signal</string>
+    <string name="connection_failed_not_worker">Unexpected response (HTTP %1$d) — this does not look like a VoiceDrop relay</string>
     <string name="url_saved">URL saved</string>
     <string name="open_settings">Open Settings</string>
     <string name="pair_blocked_no_url_title">Signaling server not configured</string>
@@ -41,8 +43,20 @@
     <string name="privacy_policy_load_failed">Could not load the bundled privacy policy. Use \"View on GitHub\" for the latest version.</string>
     <string name="view_on_github">View on GitHub</string>
     <string name="delete_contact_title">Delete contact</string>
-    <string name="delete_contact_message">Delete \"%s\"? All message history will be permanently erased.</string>
+    <string name="delete_contact_message">Delete \"%1$s\"? This removes the conversation from this device only — nothing is deleted on %1$s\'s device.</string>
     <string name="delete">Delete</string>
+    <string name="notification_action_delete">🗑 Delete for both</string>
+    <string name="message_status_pending_description">Sending</string>
+    <string name="message_status_sent_description">Sent</string>
+    <string name="message_status_delivered_description">Delivered</string>
+    <string name="message_status_played_description">Played</string>
+    <string name="message_status_failed_description">Failed to send</string>
+    <string name="message_status_too_large_description">Too large to send</string>
+    <string name="message_menu_share">Share</string>
+    <string name="message_menu_delete">Delete on both phones</string>
+    <string name="delete_message_title">Delete message?</string>
+    <string name="delete_message_description">This deletes your copy now and asks the other phone to delete its copy. The other copy may remain. Copies shared elsewhere are unaffected.</string>
+    <string name="action_retry_send">Retry sending</string>
     <string name="auto_delete">Auto-delete messages</string>
     <string name="auto_delete_none">None</string>
     <plurals name="hours">
@@ -65,18 +79,22 @@
     <string name="contact_active_checkbox_description">Use this contact for the quick tile</string>
 
     <!-- DR17.5 W6 — AEAD-fail soft prompt banner (dr14 §6.4). Shown when consecutive
-         AEAD failures cross the threshold inside a 10-minute window. Tap dismisses
-         for 24h. -->
+         AEAD failures cross the threshold inside a 10-minute window. Tap opens that
+         contact's history with "Reset secure session" confirmation open; the separate
+         dismiss control hides the banner for 24h. One contact at a time: the next
+         affected one appears once this one is dealt with. -->
     <string name="aead_soft_prompt_banner">Messages can\'t be decrypted from %s. Tap here to reset the secure session.</string>
-    <string name="aead_soft_prompt_banner_multi">Some contacts have undecryptable messages. Tap here to review.</string>
+    <string name="aead_soft_prompt_dismiss">Dismiss for 24 hours</string>
 
     <!-- DR17.5 W5 — Reset / re-pair affordances in contact detail. -->
     <string name="reset_secure_session">Reset secure session</string>
-    <string name="reset_secure_session_description">Generates a fresh ratchet. The peer will see a reset notification.</string>
+    <string name="reset_secure_session_description">Sets up new encryption keys with this contact. Your messages are kept, and those not delivered yet are sent again.</string>
     <string name="repair_contact_title">Identity key compromised? Re-pair</string>
-    <string name="repair_warning">Re-pairing wipes all message history with this contact.</string>
+    <string name="repair_warning">Re-pairing wipes this contact\'s secure-session keys and starts a fresh verification. Your message history with them is kept.</string>
     <string name="reset_initiated">Secure session reset — waiting for peer to acknowledge.</string>
     <string name="reset_refused_budget">Too many recent resets. Try again later or re-pair.</string>
+    <string name="reset_recovery_banner">This conversation\'s secure channel could not be renewed. Pairing again fixes it without losing your messages.</string>
+    <string name="reset_recovery_repair_button">Pair again</string>
 
     <!-- §3.1 — identity-verification UX -->
     <string name="verify_identity_menu">Verify identity</string>
@@ -115,4 +133,8 @@
     <string name="action_send_now">Send</string>
     <string name="slide_to_cancel">← slide to cancel</string>
     <string name="action_resume">Resume</string>
+    <string name="recording_limit_reached">Recording limit reached (20 minutes). Sending what was recorded.</string>
+    <string name="recording_failed">Recording failed. Nothing was sent.</string>
+    <string name="recording_too_large">This recording is too large to send.</string>
+    <string name="recording_all_failed">Couldn\'t send. The recording is kept — retry it from the conversation.</string>
 </resources>

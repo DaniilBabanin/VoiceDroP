@@ -1,0 +1,643 @@
+{
+  "formatVersion": 1,
+  "database": {
+    "version": 7,
+    "identityHash": "27e6e9a8fb166779848ff52408b7aa87",
+    "entities": [
+      {
+        "tableName": "contacts",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` TEXT NOT NULL, `name` TEXT NOT NULL, `publicKeyBase64` TEXT NOT NULL, `addedAt` INTEGER NOT NULL, `autoDeleteAfterMs` INTEGER NOT NULL, `pending_repair` INTEGER NOT NULL, `dhs_priv_wrapped` BLOB, `dhs_priv_hmac` BLOB, `dhs_pub` BLOB, `dhr_pub` BLOB, `rk_wrapped` BLOB NOT NULL, `rk_hmac` BLOB NOT NULL, `cks_wrapped` BLOB, `cks_hmac` BLOB, `ckr_wrapped` BLOB, `ckr_hmac` BLOB, `ns` INTEGER NOT NULL, `nr` INTEGER NOT NULL, `pn` INTEGER NOT NULL, `reset_epoch` INTEGER NOT NULL, `reset_nonce` BLOB, `expecting_ack` INTEGER NOT NULL, `auto_reset_window_start` INTEGER NOT NULL, `auto_reset_count_24h` INTEGER NOT NULL, `last_auto_reset_at` INTEGER NOT NULL, `inbound_reset_window_start` INTEGER NOT NULL, `inbound_reset_count_24h` INTEGER NOT NULL, `budget_exhausted_until` INTEGER NOT NULL, `consecutive_aead_failures` INTEGER NOT NULL, `consecutive_aead_failures_window_start` INTEGER NOT NULL, `soft_prompt_dismissed_until` INTEGER NOT NULL, `verified_at` INTEGER, `verified_fp_pair_hash` BLOB, PRIMARY KEY(`id`))",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "name",
+            "columnName": "name",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "publicKeyBase64",
+            "columnName": "publicKeyBase64",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "addedAt",
+            "columnName": "addedAt",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "autoDeleteAfterMs",
+            "columnName": "autoDeleteAfterMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "pending_repair",
+            "columnName": "pending_repair",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "dhs_priv_wrapped",
+            "columnName": "dhs_priv_wrapped",
+            "affinity": "BLOB"
+          },
+          {
+            "fieldPath": "dhs_priv_hmac",
+            "columnName": "dhs_priv_hmac",
+            "affinity": "BLOB"
+          },
+          {
+            "fieldPath": "dhs_pub",
+            "columnName": "dhs_pub",
+            "affinity": "BLOB"
+          },
+          {
+            "fieldPath": "dhr_pub",
+            "columnName": "dhr_pub",
+            "affinity": "BLOB"
+          },
+          {
+            "fieldPath": "rk_wrapped",
+            "columnName": "rk_wrapped",
+            "affinity": "BLOB",
+            "notNull": true
+          },
+          {
+            "fieldPath": "rk_hmac",
+            "columnName": "rk_hmac",
+            "affinity": "BLOB",
+            "notNull": true
+          },
+          {
+            "fieldPath": "cks_wrapped",
+            "columnName": "cks_wrapped",
+            "affinity": "BLOB"
+          },
+          {
+            "fieldPath": "cks_hmac",
+            "columnName": "cks_hmac",
+            "affinity": "BLOB"
+          },
+          {
+            "fieldPath": "ckr_wrapped",
+            "columnName": "ckr_wrapped",
+            "affinity": "BLOB"
+          },
+          {
+            "fieldPath": "ckr_hmac",
+            "columnName": "ckr_hmac",
+            "affinity": "BLOB"
+          },
+          {
+            "fieldPath": "ns",
+            "columnName": "ns",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "nr",
+            "columnName": "nr",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "pn",
+            "columnName": "pn",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "reset_epoch",
+            "columnName": "reset_epoch",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "reset_nonce",
+            "columnName": "reset_nonce",
+            "affinity": "BLOB"
+          },
+          {
+            "fieldPath": "expecting_ack",
+            "columnName": "expecting_ack",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "auto_reset_window_start",
+            "columnName": "auto_reset_window_start",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "auto_reset_count_24h",
+            "columnName": "auto_reset_count_24h",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "last_auto_reset_at",
+            "columnName": "last_auto_reset_at",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "inbound_reset_window_start",
+            "columnName": "inbound_reset_window_start",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "inbound_reset_count_24h",
+            "columnName": "inbound_reset_count_24h",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "budget_exhausted_until",
+            "columnName": "budget_exhausted_until",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "consecutive_aead_failures",
+            "columnName": "consecutive_aead_failures",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "consecutive_aead_failures_window_start",
+            "columnName": "consecutive_aead_failures_window_start",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "soft_prompt_dismissed_until",
+            "columnName": "soft_prompt_dismissed_until",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "verified_at",
+            "columnName": "verified_at",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "verified_fp_pair_hash",
+            "columnName": "verified_fp_pair_hash",
+            "affinity": "BLOB"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "id"
+          ]
+        }
+      },
+      {
+        "tableName": "messages",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`uuid` TEXT NOT NULL, `contactId` TEXT NOT NULL, `direction` INTEGER NOT NULL, `state` INTEGER NOT NULL, `transport` INTEGER NOT NULL, `encryptedFilePath` TEXT, `durationMs` INTEGER NOT NULL, `deleteAfterMs` INTEGER NOT NULL, `scheduledDeleteAt` INTEGER NOT NULL, `transcription` TEXT, `createdAt` INTEGER NOT NULL, `sentAt` INTEGER NOT NULL, `deliveredAt` INTEGER NOT NULL, `delivery_state` INTEGER NOT NULL, `waveformPeaks` BLOB, `receipt_resends` INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(`uuid`), FOREIGN KEY(`contactId`) REFERENCES `contacts`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE )",
+        "fields": [
+          {
+            "fieldPath": "uuid",
+            "columnName": "uuid",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "contactId",
+            "columnName": "contactId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "direction",
+            "columnName": "direction",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "state",
+            "columnName": "state",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "transport",
+            "columnName": "transport",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "encryptedFilePath",
+            "columnName": "encryptedFilePath",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "durationMs",
+            "columnName": "durationMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "deleteAfterMs",
+            "columnName": "deleteAfterMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "scheduledDeleteAt",
+            "columnName": "scheduledDeleteAt",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "transcription",
+            "columnName": "transcription",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "createdAt",
+            "columnName": "createdAt",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sentAt",
+            "columnName": "sentAt",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "deliveredAt",
+            "columnName": "deliveredAt",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "delivery_state",
+            "columnName": "delivery_state",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "waveformPeaks",
+            "columnName": "waveformPeaks",
+            "affinity": "BLOB"
+          },
+          {
+            "fieldPath": "receipt_resends",
+            "columnName": "receipt_resends",
+            "affinity": "INTEGER",
+            "notNull": true,
+            "defaultValue": "0"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "uuid"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_messages_contactId",
+            "unique": false,
+            "columnNames": [
+              "contactId"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_messages_contactId` ON `${TABLE_NAME}` (`contactId`)"
+          }
+        ],
+        "foreignKeys": [
+          {
+            "table": "contacts",
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION",
+            "columns": [
+              "contactId"
+            ],
+            "referencedColumns": [
+              "id"
+            ]
+          }
+        ]
+      },
+      {
+        "tableName": "pending_actions",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `contactId` TEXT NOT NULL, `type` INTEGER NOT NULL, `payload` BLOB NOT NULL, `createdAt` INTEGER NOT NULL, `retryCount` INTEGER NOT NULL)",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "contactId",
+            "columnName": "contactId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "type",
+            "columnName": "type",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "payload",
+            "columnName": "payload",
+            "affinity": "BLOB",
+            "notNull": true
+          },
+          {
+            "fieldPath": "createdAt",
+            "columnName": "createdAt",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "retryCount",
+            "columnName": "retryCount",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": true,
+          "columnNames": [
+            "id"
+          ]
+        }
+      },
+      {
+        "tableName": "skipped_message_keys",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`contact_id` TEXT NOT NULL, `dhr_pub` BLOB NOT NULL, `n` INTEGER NOT NULL, `mk_wrapped` BLOB NOT NULL, `mk_hmac` BLOB NOT NULL, `created_at` INTEGER NOT NULL, PRIMARY KEY(`contact_id`, `dhr_pub`, `n`), FOREIGN KEY(`contact_id`) REFERENCES `contacts`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE )",
+        "fields": [
+          {
+            "fieldPath": "contact_id",
+            "columnName": "contact_id",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "dhr_pub",
+            "columnName": "dhr_pub",
+            "affinity": "BLOB",
+            "notNull": true
+          },
+          {
+            "fieldPath": "n",
+            "columnName": "n",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "mk_wrapped",
+            "columnName": "mk_wrapped",
+            "affinity": "BLOB",
+            "notNull": true
+          },
+          {
+            "fieldPath": "mk_hmac",
+            "columnName": "mk_hmac",
+            "affinity": "BLOB",
+            "notNull": true
+          },
+          {
+            "fieldPath": "created_at",
+            "columnName": "created_at",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "contact_id",
+            "dhr_pub",
+            "n"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_skipped_message_keys_contact_id_created_at",
+            "unique": false,
+            "columnNames": [
+              "contact_id",
+              "created_at"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_skipped_message_keys_contact_id_created_at` ON `${TABLE_NAME}` (`contact_id`, `created_at`)"
+          }
+        ],
+        "foreignKeys": [
+          {
+            "table": "contacts",
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION",
+            "columns": [
+              "contact_id"
+            ],
+            "referencedColumns": [
+              "id"
+            ]
+          }
+        ]
+      },
+      {
+        "tableName": "pending_outbound_frames",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`uuid` BLOB NOT NULL, `contact_id` TEXT NOT NULL, `frame_kind` INTEGER NOT NULL, `wrapped_frame` BLOB NOT NULL, `frame_hmac` BLOB NOT NULL, `created_at` INTEGER NOT NULL, `attempts` INTEGER NOT NULL, `acked_uuid` BLOB, PRIMARY KEY(`uuid`), FOREIGN KEY(`contact_id`) REFERENCES `contacts`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE )",
+        "fields": [
+          {
+            "fieldPath": "uuid",
+            "columnName": "uuid",
+            "affinity": "BLOB",
+            "notNull": true
+          },
+          {
+            "fieldPath": "contact_id",
+            "columnName": "contact_id",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "frame_kind",
+            "columnName": "frame_kind",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "wrapped_frame",
+            "columnName": "wrapped_frame",
+            "affinity": "BLOB",
+            "notNull": true
+          },
+          {
+            "fieldPath": "frame_hmac",
+            "columnName": "frame_hmac",
+            "affinity": "BLOB",
+            "notNull": true
+          },
+          {
+            "fieldPath": "created_at",
+            "columnName": "created_at",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "attempts",
+            "columnName": "attempts",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "acked_uuid",
+            "columnName": "acked_uuid",
+            "affinity": "BLOB"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "uuid"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_pending_outbound_frames_contact_id_created_at",
+            "unique": false,
+            "columnNames": [
+              "contact_id",
+              "created_at"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_pending_outbound_frames_contact_id_created_at` ON `${TABLE_NAME}` (`contact_id`, `created_at`)"
+          },
+          {
+            "name": "index_pending_outbound_frames_contact_id_acked_uuid",
+            "unique": false,
+            "columnNames": [
+              "contact_id",
+              "acked_uuid"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_pending_outbound_frames_contact_id_acked_uuid` ON `${TABLE_NAME}` (`contact_id`, `acked_uuid`)"
+          }
+        ],
+        "foreignKeys": [
+          {
+            "table": "contacts",
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION",
+            "columns": [
+              "contact_id"
+            ],
+            "referencedColumns": [
+              "id"
+            ]
+          }
+        ]
+      },
+      {
+        "tableName": "prekey_epochs",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`contact_id` TEXT NOT NULL, `epoch` INTEGER NOT NULL, `status` TEXT NOT NULL, `my_priv_wrapped` BLOB NOT NULL, `my_priv_hmac` BLOB NOT NULL, `my_pub` BLOB NOT NULL, `peer_pub` BLOB, `expires_at` INTEGER, PRIMARY KEY(`contact_id`, `epoch`), FOREIGN KEY(`contact_id`) REFERENCES `contacts`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE )",
+        "fields": [
+          {
+            "fieldPath": "contact_id",
+            "columnName": "contact_id",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "epoch",
+            "columnName": "epoch",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "status",
+            "columnName": "status",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "my_priv_wrapped",
+            "columnName": "my_priv_wrapped",
+            "affinity": "BLOB",
+            "notNull": true
+          },
+          {
+            "fieldPath": "my_priv_hmac",
+            "columnName": "my_priv_hmac",
+            "affinity": "BLOB",
+            "notNull": true
+          },
+          {
+            "fieldPath": "my_pub",
+            "columnName": "my_pub",
+            "affinity": "BLOB",
+            "notNull": true
+          },
+          {
+            "fieldPath": "peer_pub",
+            "columnName": "peer_pub",
+            "affinity": "BLOB"
+          },
+          {
+            "fieldPath": "expires_at",
+            "columnName": "expires_at",
+            "affinity": "INTEGER"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "contact_id",
+            "epoch"
+          ]
+        },
+        "indices": [
+          {
+            "name": "idx_prekey_epochs_status",
+            "unique": false,
+            "columnNames": [
+              "contact_id",
+              "status"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `idx_prekey_epochs_status` ON `${TABLE_NAME}` (`contact_id`, `status`)"
+          }
+        ],
+        "foreignKeys": [
+          {
+            "table": "contacts",
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION",
+            "columns": [
+              "contact_id"
+            ],
+            "referencedColumns": [
+              "id"
+            ]
+          }
+        ]
+      }
+    ],
+    "setupQueries": [
+      "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '27e6e9a8fb166779848ff52408b7aa87')"
+    ]
+  }
+}

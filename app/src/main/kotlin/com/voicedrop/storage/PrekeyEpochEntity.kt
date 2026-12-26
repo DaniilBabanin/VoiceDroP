@@ -15,7 +15,8 @@ import androidx.room.Index
  *   - At most one row per (contact_id, status) for each of the three statuses.
  *   - active.peer_pub is non-NULL whenever any row exists.
  *   - pending.peer_pub IS NULL while status='pending'.
- *   - previous.expires_at is non-NULL and > 0.
+ *   - previous.expires_at is NULL until the peer has used the session that replaced it:
+ *     it may still need this prekey to repeat its reset request.
  *
  * Wrapped priv binding: HMAC over column tag "prekey_epochs.my_priv_wrapped" plus
  * rowId = contact_id.toByteArray(UTF_8) || 0x00 || be32(epoch). Moving a wrapped

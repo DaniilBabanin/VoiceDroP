@@ -8,11 +8,21 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface ContactDao {
+    @Query("SELECT * FROM contacts WHERE id = :id")
+    fun getByIdBlocking(id: String): ContactEntity?
+
     @Upsert
     suspend fun upsert(contact: ContactEntity)
 
     @Delete
     suspend fun delete(contact: ContactEntity)
+
+    /**
+     * Saves only the timer. A full-row save from the UI would write back session
+     * state read before the dialog opened. Returns 0 when the contact is gone.
+     */
+    @Query("UPDATE contacts SET autoDeleteAfterMs = :autoDeleteAfterMs WHERE id = :id")
+    suspend fun updateAutoDelete(id: String, autoDeleteAfterMs: Long): Int
 
     @Query("SELECT * FROM contacts WHERE id = :id")
     suspend fun getById(id: String): ContactEntity?
@@ -40,6 +50,8 @@ interface ContactDao {
              WHERE m.contactId = c.id ORDER BY m.createdAt DESC LIMIT 1) AS lastMessageState,
           (SELECT m.durationMs FROM messages m
              WHERE m.contactId = c.id ORDER BY m.createdAt DESC LIMIT 1) AS lastMessageDurationMs,
+          (SELECT m.delivery_state FROM messages m
+             WHERE m.contactId = c.id ORDER BY m.createdAt DESC LIMIT 1) AS lastMessageDeliveryState,
           (SELECT COUNT(*) FROM messages m
              WHERE m.contactId = c.id
                AND m.direction = ${MessageEntity.DIRECTION_INBOUND}

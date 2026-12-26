@@ -55,6 +55,8 @@ class ContactListActivity : AppCompatActivity() {
     private lateinit var recyclerView: RecyclerView
     private lateinit var aeadSoftPrompt: AeadFailureSoftPrompt
     private var aeadBannerPollJob: Job? = null
+    /** The contact the AEAD banner currently names, read by its click listeners at click time. */
+    private var currentAeadPrompt: ContactEntity? = null
 
     // Captured on the main thread in onCreate so the Dispatchers.Default
     // preview-builder doesn't touch the View hierarchy / theme from a worker.
@@ -182,7 +184,8 @@ class ContactListActivity : AppCompatActivity() {
     private fun buildUiState(meta: ContactRowMeta): ContactRowUiState {
         val ctx = this
         val avatar = AvatarFactory.forContact(ctx, meta.contact.id, meta.contact.name)
-        val preview = buildPreviewText(meta)
+        val status = lastMessageStatus(meta)
+        val preview = buildPreviewText(meta, status)
         val timestamp = RelativeTime.format(meta.lastMessageAt, System.currentTimeMillis())
         val isActive = ActiveContactsPrefs.getActiveIds(ctx).contains(meta.contact.id)
         return ContactRowUiState(
@@ -190,6 +193,8 @@ class ContactListActivity : AppCompatActivity() {
             name = meta.contact.name,
             avatarDrawable = avatar,
             previewText = preview,
+            previewStatus = status,
+            previewDescription = buildPreviewDescription(meta, status),
             timestampText = timestamp,
             badgeCount = meta.unreadCount,
             isActive = isActive,
@@ -197,16 +202,26 @@ class ContactListActivity : AppCompatActivity() {
     }
 
     /**
+     * The one display rule ([messageDisplayStatus]), applied to the contact row's
+     * last message. Null when the contact has no messages at all (the three
+     * `lastMessage*` columns are SQL NULL together in that case).
+     */
+    private fun lastMessageStatus(meta: ContactRowMeta): MessageDisplayStatus? {
+        val direction = meta.lastMessageDirection ?: return null
+        val state = meta.lastMessageState ?: return null
+        return messageDisplayStatus(direction, state, meta.lastMessageDeliveryState ?: MessageEntity.DELIVERY_PENDING)
+    }
+
+    /**
      * §A — preview-text builder. Empty-history rows render the localized italic
      * onboarding hint; otherwise a glyph + duration line with weight/colour cues
      * that mirror [MessageAdapter]'s in-bubble glyphs.
      */
-    private fun buildPreviewText(meta: ContactRowMeta): CharSequence {
+    private fun buildPreviewText(meta: ContactRowMeta, status: MessageDisplayStatus?): CharSequence {
         val ctx = this
         val direction = meta.lastMessageDirection
-        val state = meta.lastMessageState
         val durationMs = meta.lastMessageDurationMs
-        if (direction == null || state == null || durationMs == null) {
+        if (status == null || direction == null || durationMs == null) {
             val empty = ctx.getString(R.string.contact_preview_no_messages)
             val sb = SpannableStringBuilder(empty)
             sb.setSpan(StyleSpan(Typeface.ITALIC), 0, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -215,11 +230,11 @@ class ContactListActivity : AppCompatActivity() {
         val sb = SpannableStringBuilder()
         val duration = formatDurationShort(durationMs)
         if (direction == MessageEntity.DIRECTION_OUTBOUND) {
-            when (state) {
-                MessageEntity.STATE_OUTBOX -> sb.append("…  ")
-                MessageEntity.STATE_SENT -> sb.append("✓  ")
-                MessageEntity.STATE_DELIVERED -> sb.append("✓✓  ")
-                MessageEntity.STATE_PLAYED -> {
+            when (status) {
+                MessageDisplayStatus.PENDING -> sb.append("…  ")
+                MessageDisplayStatus.SENT -> sb.append("✓  ")
+                MessageDisplayStatus.DELIVERED -> sb.append("✓✓  ")
+                MessageDisplayStatus.PLAYED -> {
                     val start = sb.length
                     sb.append("✓✓")
                     sb.setSpan(
@@ -229,12 +244,12 @@ class ContactListActivity : AppCompatActivity() {
                     )
                     sb.append("  ")
                 }
-                MessageEntity.STATE_UNDELIVERABLE -> sb.append("!  ")
-                else -> { /* nothing */ }
+                MessageDisplayStatus.FAILED, MessageDisplayStatus.TOO_LARGE -> sb.append("!  ")
+                MessageDisplayStatus.DELETED -> { /* the row is gone before this can render */ }
             }
             sb.append(duration)
         } else {
-            val unread = state == MessageEntity.STATE_SENT || state == MessageEntity.STATE_DELIVERED
+            val unread = status == MessageDisplayStatus.DELIVERED
             if (unread) {
                 val start = sb.length
                 sb.append("↓ ").append(duration)
@@ -248,6 +263,13 @@ class ContactListActivity : AppCompatActivity() {
             }
         }
         return sb
+    }
+
+    /** Null for a received message; the view then reads [buildPreviewText]'s own text. */
+    private fun buildPreviewDescription(meta: ContactRowMeta, status: MessageDisplayStatus?): CharSequence? {
+        val durationMs = meta.lastMessageDurationMs
+        if (status == null || durationMs == null || meta.lastMessageDirection != MessageEntity.DIRECTION_OUTBOUND) return null
+        return sentPreviewDescription(this, status, formatDurationShort(durationMs))
     }
 
     private fun formatDurationShort(ms: Int): String {
@@ -300,40 +322,58 @@ class ContactListActivity : AppCompatActivity() {
      * DR17.5 W6 — poll AeadFailureSoftPrompt for any contact in [State.ShouldPrompt]
      * state. AeadFailureSoftPrompt.evaluate is suspend (one-shot), not a Flow — we
      * tick every 5s to pick up new threshold crossings without a Room observer.
-     * Tap on the banner dismisses for 24h (per dr14 §6.4).
+     *
+     * One contact at a time: the banner names the first affected one; the next
+     * appears once that one is dismissed or its reset clears the counter. Tapping
+     * the banner opens that contact's history with "Reset secure session" already
+     * open; a separate control dismisses it for 24h (per dr14 §6.4).
+     *
+     * The click listeners are set once, outside the loop, and read [currentAeadPrompt]
+     * at click time rather than a value captured by a given tick's closure — a tick
+     * every 5s must never leave a listener acting on a contact an earlier tick saw,
+     * once a later tick has moved on from it.
      */
     private fun startAeadBannerPolling() {
-        val banner = findViewById<TextView>(R.id.banner_aead_soft_prompt)
+        val banner = findViewById<View>(R.id.banner_aead_soft_prompt)
+        val bannerText = findViewById<TextView>(R.id.banner_aead_soft_prompt_text)
+        val bannerDismiss = findViewById<View>(R.id.banner_aead_soft_prompt_dismiss)
+
+        bannerText.setOnClickListener {
+            val contact = currentAeadPrompt ?: return@setOnClickListener
+            val intent = Intent(this, MessageHistoryActivity::class.java).apply {
+                putExtra(MessageHistoryActivity.EXTRA_CONTACT_ID, contact.id)
+                putExtra(MessageHistoryActivity.EXTRA_CONTACT_NAME, contact.name)
+                putExtra(MessageHistoryActivity.EXTRA_OPEN_RESET_CONFIRM, true)
+                addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            }
+            startActivity(intent)
+        }
+        bannerDismiss.setOnClickListener {
+            val contact = currentAeadPrompt ?: return@setOnClickListener
+            scope.launch {
+                withContext(Dispatchers.IO) { aeadSoftPrompt.dismiss(contact.id) }
+                if (currentAeadPrompt?.id == contact.id) {
+                    currentAeadPrompt = null
+                    banner.visibility = View.GONE
+                }
+            }
+        }
+
         aeadBannerPollJob?.cancel()
         aeadBannerPollJob = scope.launch {
             while (true) {
                 val contacts = try {
                     repository.getAllContacts().first()
                 } catch (_: Exception) { emptyList() }
-                val prompts = withContext(Dispatchers.IO) {
-                    contacts.mapNotNull { c ->
-                        val state = aeadSoftPrompt.evaluate(c.id)
-                        if (state is AeadFailureSoftPrompt.State.ShouldPrompt) c else null
-                    }
+                val prompt = withContext(Dispatchers.IO) {
+                    contacts.firstOrNull { c -> aeadSoftPrompt.evaluate(c.id) is AeadFailureSoftPrompt.State.ShouldPrompt }
                 }
-                if (prompts.isEmpty()) {
+                currentAeadPrompt = prompt
+                if (prompt == null) {
                     banner.visibility = View.GONE
-                    banner.setOnClickListener(null)
                 } else {
                     banner.visibility = View.VISIBLE
-                    banner.text = if (prompts.size == 1) {
-                        getString(R.string.aead_soft_prompt_banner, prompts[0].name)
-                    } else {
-                        getString(R.string.aead_soft_prompt_banner_multi)
-                    }
-                    banner.setOnClickListener {
-                        scope.launch {
-                            withContext(Dispatchers.IO) {
-                                prompts.forEach { aeadSoftPrompt.dismiss(it.id) }
-                            }
-                            banner.visibility = View.GONE
-                        }
-                    }
+                    bannerText.text = getString(R.string.aead_soft_prompt_banner, prompt.name)
                 }
                 delay(5_000L)
             }

@@ -1,5 +1,6 @@
 package com.voicedrop.audio
 
+import android.util.Log
 import eu.buney.kopus.OpusDecoder as KopusDecoder
 
 class OpusDecoder {
@@ -26,6 +27,14 @@ class OpusDecoder {
         val decodedPerChannel = decoder.decode(opusBytes, 0, opusBytes.size, outPcm, 0, maxPerChannel)
         val total = decodedPerChannel * channels
         return if (total == outPcm.size) outPcm else outPcm.copyOf(total)
+    }
+
+    /** Null when the packet is damaged. Audio comes from peers, so callers must expect that. */
+    fun decodeOrNull(opusBytes: ByteArray): ShortArray? = try {
+        decode(opusBytes)
+    } catch (e: Exception) {
+        Log.w("VoiceDrop/Opus", "undecodable packet of ${opusBytes.size} bytes: ${e.message}")
+        null
     }
 
     fun release() {

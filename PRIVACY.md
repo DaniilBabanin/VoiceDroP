@@ -1,7 +1,7 @@
 # Privacy Policy
 
-**Effective date:** 2026-06-11
-**Version:** 1.2
+**Effective date:** 2026-12-25
+**Version:** 1.3
 **Applies to:** VoiceDrop for Android, all versions through 1.4.x.
 
 VoiceDrop is an account-free, end-to-end-encrypted voice messaging app. There is no developer-operated backend, no telemetry, and no sign-up. This policy describes the data the app stores on your device, the limited metadata that traverses third-party infrastructure during message delivery, and the practical limits of deletion and erasure.
@@ -19,7 +19,7 @@ For security vulnerability reporting and the cryptography export notice, see [SE
 - **The Cloudflare Worker** used for signaling and relay sees ciphertext, IP addresses, connection timing, and stable per-contact key fingerprints — but no plaintext audio, display names, or decryption keys.
 - **STUN servers** (Cloudflare and Google) see your public IP address and UDP port when the app performs NAT discovery.
 - **Forward secrecy applies in transit, not at rest.** Per-message keys protect past traffic against a key compromise, but messages already stored on your device are readable by anyone who can read your device's storage (see Section 5).
-- **Deletion across devices is best-effort.** Deleting on your phone removes the message locally immediately; the recipient's copy may or may not be deleted depending on connectivity.
+- **Either person can ask for a message to be deleted on both phones.** Your copy is deleted at once. The other phone deletes its copy when it receives the request, which can take time or fail. See Section 6.
 
 ---
 
@@ -44,6 +44,7 @@ Everything below stays on your device. Nothing in this section is transmitted to
 - **Contacts** — display name and public keys for each paired contact, in a local Room database.
 - **Per-contact preferences** — auto-delete timer (None / 1 h / 24 h / 7 d), pairing verification state, last-seen timestamps.
 - **Outbox queue** — pending outbound messages waiting for delivery, encrypted with the recipient's key.
+- **Received-frame record** — for each contact, the ID of every voice-message or receipt frame you've opened (and of a message the sender deleted before it reached you), the time you received it, and how many times you've resent a receipt for it. This lets the app recognize a message or control signal (including "played" and "delete" notices, which carry no message of their own) that arrives again — a retry, or a redelivery after your acknowledgement was lost — without mistaking it for a decryption failure, even for a message you've since deleted, whose own row no longer exists to check against. Kept for 100 days, including after the message itself is deleted, then removed.
 - **App settings** — your display name, signaling server URL, onboarding state.
 
 VoiceDrop does not transmit to the developer or collect from your device: your Android contact list, location, advertising ID, device identifiers (IMEI, MAC, Android ID), phone number, microphone input outside of recording sessions you initiate, or any usage analytics.
@@ -96,12 +97,17 @@ VoiceDrop encrypts every message with a Double Ratchet: an X25519 DH ratchet fee
 
 ## 6. Delete propagation across devices
 
-When you delete a message on your device, the app:
+Either person in a conversation can delete a single message and ask the other phone to delete its copy, whoever sent it: from the message history (long-press the message), or from the notification of a message you received. This also means that **your contact can remove your copy of a message you sent them**.
 
-1. Removes the database row, overwrites the audio file with zeros in place, and unlinks it from the app's private storage. (Note: on flash storage with wear leveling, the overwrite is best-effort — old data may persist on remapped physical blocks. The app does not perform cryptographic erasure of the underlying flash cells.)
-2. Sends a DELETE signal to the peer through the signaling channel, asking the peer's app to do the same.
+When you delete a message, the app:
 
-The DELETE signal is **best-effort**. If the peer is offline, the signal queues; if the queue is purged or the peer never reconnects to the same signaling URL, the peer's copy is **not deleted**. You should assume that any message you have sent may persist on the recipient's device indefinitely, regardless of your local deletion action.
+1. Removes that message's database row completely on your device, and overwrites its audio file with zeros in place before removing it — unless that same recording was also sent to other contacts, in which case the file is kept on disk until no remaining message row still references it. (Note: on flash storage with wear leveling, the overwrite is best-effort — old data may persist on remapped physical blocks. The app does not perform cryptographic erasure of the underlying flash cells.) The received-frame record described in Section 2 is not affected by deleting a message; it stays on its own 100-day schedule so a redelivery of the deleted message is still recognized.
+2. Stops sending the message, if it was still waiting to be sent.
+3. Sends the other person's app an encrypted delete request, queued in your local outbox the same way a voice message is. Their app then deletes its copy in the same way. If the request arrives before the message, their app records the message's ID and does not show the message when it arrives.
+
+**The request is best-effort.** It is repeated for up to 30 days until the other phone confirms it; after that it is dropped and the other copy stays. App versions up to 1.4.2.10 carry out a request only for messages the requester sent. Nothing can recall a recording that was shared outside the app or copied from the device. You should assume that a message you have sent may persist, regardless of your deletion.
+
+The auto-delete timer (Section 7) and deleting a whole contact affect only your own device and send no request.
 
 ---
 
@@ -109,8 +115,8 @@ The DELETE signal is **best-effort**. If the peer is offline, the signal queues;
 
 The per-contact auto-delete timer (None / 1 h / 24 h / 7 d) affects messages your contact has set on **their** copy of the conversation; the timer is enforced on the device that holds the message.
 
-- **Messages you receive:** the timer starts when delivery completes on your device. After the interval elapses, the database row is removed and the encrypted audio file is unlinked, with the same flash-storage caveat described in Section 6.
-- **Messages you send:** your local outbound copy is **not** auto-deleted. Sent messages remain on your device until you delete them manually or uninstall the app.
+- **Messages you receive:** the timer starts when delivery completes on your device. After the interval elapses, the database row is removed and the audio file is unlinked, with the same flash-storage caveat described in Section 6.
+- **Messages you send:** your local outbound copy is **not** auto-deleted. Sent messages remain on your device until you or your contact delete the message, or you delete the contact, clear app data or uninstall the app.
 
 You are solely responsible for compliance with any legal hold, e-discovery, regulatory retention, or evidence-preservation obligation that may apply to communications you send or receive. If you are subject to such obligations, set auto-delete to **None** and do not delete messages manually. VoiceDrop is not designed or warranted as a record-keeping system for any regulated communication (including HIPAA, GLBA, SOX, MiFID, or similar regimes).
 
@@ -140,7 +146,7 @@ The developer holds no personal data of yours on any server. Subject access, del
 
 - **Cloudflare** holds the operational logs produced by its edge in front of your Worker and by its STUN service. Erasure or access requests for that data must be directed to Cloudflare via their published process.
 - **Google** holds the operational logs produced by its STUN endpoints. Requests must be directed to Google.
-- **Other VoiceDrop users** hold the copy of any message that you sent to them. The best-effort DELETE signal (Section 6) is your only technical remedy; legally, your erasure right against another individual is limited by applicable law.
+- **Other VoiceDrop users** hold the copy of any message that you sent to them. Deleting a message asks their app to delete that copy, but the copy may remain, and copies shared elsewhere are unaffected (see Section 6); legally, your erasure right against another individual is limited by applicable law.
 
 ### 8.4 Children
 
@@ -166,7 +172,8 @@ Voice recordings may contain protected health information, biometric voiceprints
 
 | Where | What | How long |
 |---|---|---|
-| Your device | Message audio, contacts, settings | Until you delete a message, the auto-delete timer expires it (receiving side only), you clear app data, or you uninstall. |
+| Your device | Message audio, contacts, settings | Until you or your contact delete the message, you delete the contact, the auto-delete timer expires it (receiving side only), you clear app data, or you uninstall. |
+| Your device | Received-frame record (contact, frame ID, time received, receipt-resend count) | 100 days, also after the message itself is deleted, or until you delete the contact. |
 | Your Cloudflare Worker | Relayed ciphertext blobs | Until the recipient acknowledges pickup, or 7 days, whichever comes first. |
 | Cloudflare edge / STUN | IP-level operational logs | Per Cloudflare's published retention policy. |
 | Google STUN | IP-level operational logs | Per Google's published retention policy. |

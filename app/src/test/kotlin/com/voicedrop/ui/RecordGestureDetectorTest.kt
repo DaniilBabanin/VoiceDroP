@@ -119,4 +119,26 @@ class RecordGestureDetectorTest {
         detector.onTouch(view, motion(MotionEvent.ACTION_CANCEL, 0f))
         assertEquals(listOf("start", "stop"), events)
     }
+
+    @Test
+    fun pressedWhileRecording_whichEndsBeforeTheRelease_neverStartsAnother() {
+        for (fingerMoves in listOf(false, true)) {
+            events.clear()
+            recording = true
+            detector.onTouch(view, motion(MotionEvent.ACTION_DOWN, 0f))
+            recording = false // the length limit
+            fakeClockMs += 5_000L
+            if (fingerMoves) detector.onTouch(view, motion(MotionEvent.ACTION_MOVE, 0f))
+            detector.onTouch(view, motion(MotionEvent.ACTION_UP, 0f))
+            assertEquals("finger moves: $fingerMoves", listOf("stop"), events)
+        }
+    }
+
+    @Test
+    fun secondOfTwoQuickTaps_whileTheRecordingIsStillStarting_stops() {
+        detector.onTouch(view, motion(MotionEvent.ACTION_DOWN, 0f))
+        recording = true // the first tap takes effect
+        detector.onTouch(view, motion(MotionEvent.ACTION_UP, 0f))
+        assertEquals(listOf("stop"), events)
+    }
 }

@@ -101,9 +101,11 @@ class RePairWipeTest {
         assertEquals(0L, after.soft_prompt_dismissed_until)
         assertEquals(1, after.pending_repair)
 
-        // Skipped keys + outbox cleared.
         assertEquals(0, db.skippedMessageKeyDao().getByContact(contactId).size)
-        assertEquals(0, db.pendingOutboundFrameDao().getByContact(contactId).size)
+        // The reset is gone, the message waits to be encrypted for the new pairing.
+        val waiting = db.pendingOutboundFrameDao().getByContact(contactId).single()
+        assertEquals(PendingOutboundFrameEntity.FRAME_KIND_DATA, waiting.frame_kind)
+        assertEquals(PendingOutboundFrameEntity.SESSION_UNKNOWN, waiting.session_epoch)
 
         // Messages preserved — user owns the plaintext.
         assertEquals(2, countMessages(contactId))

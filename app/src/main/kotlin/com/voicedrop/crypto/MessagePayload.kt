@@ -89,6 +89,17 @@ object MessagePayload {
             putLong(targetUuid.leastSignificantBits)
         }.array()
 
+    /** The kind byte of an encoded payload, or null when it is empty. */
+    fun kindOf(payload: ByteArray): Int? = payload.firstOrNull()?.toInt()
+
+    /** The 16-byte UUID that an encoded DELETE or PLAYED refers to, else null. */
+    fun targetOf(payload: ByteArray): ByteArray? =
+        if (payload.size == DELETE_BYTES && (payload[0] == KIND_DELETE || payload[0] == KIND_PLAYED)) {
+            payload.copyOfRange(KIND_BYTES, DELETE_BYTES)
+        } else {
+            null
+        }
+
     fun parse(bytes: ByteArray): Parsed {
         if (bytes.isEmpty()) throw InvalidPayload("payload empty")
         val kind = bytes[0]

@@ -17,6 +17,9 @@ class MessageRepository(
 
     suspend fun upsertContact(contact: ContactEntity) = contactDao.upsert(contact)
 
+    suspend fun updateAutoDelete(contactId: String, autoDeleteAfterMs: Long): Int =
+        contactDao.updateAutoDelete(contactId, autoDeleteAfterMs)
+
     suspend fun deleteContact(contact: ContactEntity) = contactDao.delete(contact)
 
     // Messages
@@ -43,8 +46,6 @@ class MessageRepository(
     suspend fun updateWaveformPeaks(uuid: String, peaks: ByteArray): Int =
         messageDao.updateWaveformPeaks(uuid, peaks)
 
-    suspend fun markDeleted(uuid: String) = messageDao.markDeleted(uuid)
-
     suspend fun getMessage(uuid: String): MessageEntity? = messageDao.getByUuid(uuid)
 
     suspend fun getMessagesForContact(contactId: String): List<MessageEntity> =
@@ -64,14 +65,20 @@ class MessageRepository(
      * Hard-delete a message row and, if no other row references the same
      * on-disk opus file, secure-delete the file. The refcount makes fan-out
      * safe: N rows can share one file; only the last delete removes the bytes.
+     *
+     * Deletion removes the row outright — there is no soft-deleted, tombstone
+     * state; the received-frame ledger already makes a late repeat of a
+     * retracted or expired frame harmless on its own. Used by timed
+     * deletion (AutoDeleteWorker) and by deleting a contact; a deletion by the
+     * user goes through [com.voicedrop.network.MessageDeletion]. A
+     * message deleted twice at once — the same row from two callers, or two
+     * rows that share a file — never double-wipes or leaves an orphaned blob;
+     * see [MessageDao.deleteAndCountRemaining].
      */
     suspend fun deleteMessageWithBlobCleanup(message: MessageEntity) {
         val path = message.encryptedFilePath
-        messageDao.deleteByUuid(message.uuid)
-        if (path != null) {
-            val remaining = messageDao.countByEncryptedFilePath(path)
-            if (remaining == 0) secureDeleteFile(File(path))
-        }
+        val remaining = messageDao.deleteAndCountRemaining(message.uuid, path)
+        if (path != null && remaining == 0) SharedAudio.eraseIfUnused(messageDao, File(path))
     }
 
     /**
@@ -83,26 +90,6 @@ class MessageRepository(
         val messages = messageDao.getByContactList(contactId)
         for (m in messages) deleteMessageWithBlobCleanup(m)
     }
-
-    /**
-     * Soft-delete a single message row (sets STATE_DELETED, nulls path) and,
-     * if no other row still references the same on-disk opus file, secure-wipe
-     * the file. Refcount-safe replacement for the bare `secureDelete(file)` +
-     * `markDeleted(uuid)` pair used by per-message deletes (notification swipe,
-     * scheduled auto-delete) — without this, a fanned-out blob shared by N
-     * recipients would be wiped on the first recipient's delete, breaking
-     * playback for the rest.
-     */
-    suspend fun markDeletedWithBlobRefcount(message: MessageEntity) {
-        val path = message.encryptedFilePath
-        messageDao.markDeleted(message.uuid)
-        if (path != null) {
-            val remaining = messageDao.countByEncryptedFilePath(path)
-            if (remaining == 0) secureDeleteFile(File(path))
-        }
-    }
-
-    private fun secureDeleteFile(file: File) = secureDelete(file)
 
     companion object {
         /**

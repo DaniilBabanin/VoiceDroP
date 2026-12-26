@@ -130,26 +130,26 @@ class PlayedReceiptEndToEndTest {
         val playedPayload = MessagePayload.encodePlayed(targetUuid)
         val sent = bobEnc.encryptAndSend(bob.contactId, playedPayload) { _, _, _ -> null }
 
-        // Alice decrypts; callback drives the handler.
+        // Alice decrypts; the callback runs the handler inside the transaction, like production.
         val aliceDec = makeDecryptor(alice)
         val handlerRef = PlayedInboundHandler(alice.db)
         val aliceContactId = alice.contactId   // Bob's fp as seen from Alice = alice.contactId
 
-        var capturedTargetUuid: UUID? = null
+        var handlerOutcome: PlayedInboundHandler.Outcome? = null
         val result = aliceDec.receive(
             alice.contactId,
             (FrameCodec.decode(sent.wireBytes) as FrameCodec.DecodeResult.Ok).frame
         ) { plaintext, _, _, _ ->
             val parsed = MessagePayload.parse(plaintext)
             assertTrue("inner plaintext must be Parsed.Played", parsed is MessagePayload.Parsed.Played)
-            capturedTargetUuid = (parsed as MessagePayload.Parsed.Played).targetUuid
+            handlerOutcome = handlerRef.applyInsideTxn(
+                aliceContactId, (parsed as MessagePayload.Parsed.Played).targetUuid
+            )
             // KIND_PLAYED frames do not create an inbound message row.
             null
         }
 
         assertTrue("receive must deliver the frame", result is RatchetDecryptAndPersist.Result.Delivered)
-        // Mutex is now released — safe to call handler (mirrors postDeliveredSideEffects).
-        val handlerOutcome = handlerRef.onPlayedDecrypted(aliceContactId, capturedTargetUuid!!)
         assertSame("handler must return Played", PlayedInboundHandler.Outcome.Played, handlerOutcome)
 
         val row = alice.db.messageDao().getByUuid(hex32)
@@ -190,20 +190,20 @@ class PlayedReceiptEndToEndTest {
         val handlerRef = PlayedInboundHandler(alice.db)
         val aliceContactId = alice.contactId
 
-        var capturedTargetUuid: UUID? = null
+        var handlerOutcome: PlayedInboundHandler.Outcome? = null
         val result = aliceDec.receive(
             alice.contactId,
             (FrameCodec.decode(sent.wireBytes) as FrameCodec.DecodeResult.Ok).frame
         ) { plaintext, _, _, _ ->
             val parsed = MessagePayload.parse(plaintext)
             assertTrue("inner plaintext must be Parsed.Played", parsed is MessagePayload.Parsed.Played)
-            capturedTargetUuid = (parsed as MessagePayload.Parsed.Played).targetUuid
+            handlerOutcome = handlerRef.applyInsideTxn(
+                aliceContactId, (parsed as MessagePayload.Parsed.Played).targetUuid
+            )
             null
         }
 
         assertTrue("receive must deliver the frame", result is RatchetDecryptAndPersist.Result.Delivered)
-        // Mutex is now released — safe to call handler (mirrors postDeliveredSideEffects).
-        val handlerOutcome = handlerRef.onPlayedDecrypted(aliceContactId, capturedTargetUuid!!)
         assertSame("handler must return NoChange for DELETED row", PlayedInboundHandler.Outcome.NoChange, handlerOutcome)
 
         val row = alice.db.messageDao().getByUuid(hex32)

@@ -30,34 +30,38 @@ class PeakExtractor {
     suspend fun extract(opusPath: String): ByteArray? = withContext(Dispatchers.IO) {
         val file = File(opusPath)
         if (!file.exists()) return@withContext null
-        val opusBytes = file.readBytes()
         val decoder = OpusDecoder()
         decoder.init(sampleRate, 1)
-        val accumulator = PeakAccumulator()
-        var ok = false
-
         try {
-            val input = ByteArrayInputStream(opusBytes)
-            val lenBuf = ByteArray(4)
-            while (isActive && input.available() > 0) {
-                if (input.read(lenBuf) != 4) return@withContext null
-                val packetSize = ByteBuffer.wrap(lenBuf).order(ByteOrder.LITTLE_ENDIAN).int
-                if (packetSize <= 0 || packetSize > 65536) return@withContext null
-
-                val packetBuf = ByteArray(packetSize)
-                if (input.read(packetBuf) != packetSize) return@withContext null
-
-                val pcm = decoder.decode(packetBuf)
-                accumulator.feed(pcm, pcm.size)
-            }
-            // Only treat a fully drained stream as success; partial reads or
-            // cancellation must not produce a peak array (we'd persist a
-            // truncated waveform under the IS-NULL guard, locking it in).
-            ok = isActive && input.available() == 0
+            peaksOf(file.readBytes(), { isActive }, decoder::decodeOrNull)
         } finally {
             decoder.release()
         }
+    }
 
-        if (ok) accumulator.build() else null
+    /** [decode] returns null for a damaged packet. The waveform ends there, like playback does. */
+    internal fun peaksOf(
+        opusBytes: ByteArray,
+        isActive: () -> Boolean,
+        decode: (ByteArray) -> ShortArray?
+    ): ByteArray? {
+        val accumulator = PeakAccumulator()
+        val input = ByteArrayInputStream(opusBytes)
+        val lenBuf = ByteArray(4)
+        while (input.available() > 0) {
+            // A partial read must not produce peaks: we'd persist a truncated
+            // waveform under the IS-NULL guard, locking it in.
+            if (!isActive()) return null
+            if (input.read(lenBuf) != 4) return null
+            val packetSize = ByteBuffer.wrap(lenBuf).order(ByteOrder.LITTLE_ENDIAN).int
+            if (packetSize <= 0 || packetSize > 65536) return null
+
+            val packetBuf = ByteArray(packetSize)
+            if (input.read(packetBuf) != packetSize) return null
+
+            val pcm = decode(packetBuf) ?: break
+            accumulator.feed(pcm, pcm.size)
+        }
+        return accumulator.build()
     }
 }

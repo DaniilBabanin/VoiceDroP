@@ -41,6 +41,7 @@ class ContactAdapter(
             avatar.setImageDrawable(state.avatarDrawable)
             nameText.text = state.name
             previewText.text = state.previewText
+            previewText.contentDescription = state.previewDescription
             timestampText.text = state.timestampText
             timestampText.visibility = if (state.timestampText.isEmpty()) View.GONE else View.VISIBLE
 
@@ -63,15 +64,18 @@ class ContactAdapter(
     }
 
     companion object {
-        private val DIFF_CALLBACK = object : DiffUtil.ItemCallback<ContactRowUiState>() {
+        // internal, not private: unit-tested directly (MessageDisplayDiffTest).
+        internal val DIFF_CALLBACK = object : DiffUtil.ItemCallback<ContactRowUiState>() {
             override fun areItemsTheSame(a: ContactRowUiState, b: ContactRowUiState) = a.id == b.id
 
             // Drawable equality is reference-based and would force needless rebinds
             // when AvatarFactory's LRU returns the cached drawable for the same id.
-            // Compare on the render-driving scalars instead.
+            // Compare on the render-driving scalars instead. previewStatus stands for the
+            // colour and the description, which the characters of previewText do not show.
             override fun areContentsTheSame(a: ContactRowUiState, b: ContactRowUiState): Boolean =
                 a.name == b.name &&
                     a.previewText.toString() == b.previewText.toString() &&
+                    a.previewStatus == b.previewStatus &&
                     a.timestampText == b.timestampText &&
                     a.badgeCount == b.badgeCount &&
                     a.isActive == b.isActive

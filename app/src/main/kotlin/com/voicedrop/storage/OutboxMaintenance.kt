@@ -16,8 +16,9 @@ object OutboxMaintenance {
     const val OUTBOX_RECEIPT_CAP_PER_CONTACT: Int = 2000
 
     /**
-     * Per-message cap on RECEIPT *re-emits* (after the original). Bounds the
-     * patient-replay Ns drip to ≤ K advances per distinct captured DATA frame.
+     * Cap on RECEIPT *re-emits* (after the original) for one sealed copy of a
+     * message. Bounds the patient-replay Ns drip to ≤ K advances per distinct
+     * captured DATA frame.
      * K=5 comfortably covers any realistic RECEIPT loss/recovery.
      */
     const val RECEIPT_RESEND_CAP: Int = 5

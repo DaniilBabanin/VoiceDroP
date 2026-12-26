@@ -13,20 +13,21 @@ import android.os.VibratorManager
 import android.util.Log
 import androidx.core.app.ServiceCompat
 import com.google.crypto.tink.subtle.X25519
+import com.voicedrop.R
 import com.voicedrop.audio.AudioPlayer
 import com.voicedrop.audio.AudioRecorder
+import com.voicedrop.audio.VoiceRecorder
 import com.voicedrop.crypto.AutoResetTrigger
 import com.voicedrop.crypto.Bootstrap
 import com.voicedrop.crypto.KeyManager
 import com.voicedrop.crypto.RatchetDecryptAndPersist
 import com.voicedrop.crypto.RatchetEncryptAndSend
 import com.voicedrop.crypto.MessagePayload
-import com.voicedrop.crypto.PlayedInboundHandler
-import com.voicedrop.crypto.ReceiptInboundHandler
 import com.voicedrop.crypto.ResetReceive
-import com.voicedrop.crypto.ResetRetransmitJob
+import com.voicedrop.crypto.RatchetSealer
 import com.voicedrop.network.ConnectionManager
 import com.voicedrop.network.IngestRateLimiter
+import com.voicedrop.network.OutboxScheduler
 import com.voicedrop.network.PendingOutboxReplay
 import com.voicedrop.notification.NotificationHelper
 import com.voicedrop.storage.AppDatabase
@@ -36,20 +37,51 @@ import com.voicedrop.storage.TransportType
 import com.voicedrop.ui.SettingsActivity.Companion.PREF_RELAY_FALLBACK_ENABLED
 import com.voicedrop.ui.AllWidgetProvider
 import com.voicedrop.ui.VoiceDropWidgetProvider
+import com.voicedrop.util.MessageIds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import java.io.File
-import java.io.IOException
 import java.util.UUID
+
+/**
+ * Placeholder row for a recipient [MultiRecipientSender] could not reach, so the
+ * audio stays retryable from history. Its own 16 random bytes become the uuid, hex
+ * without dashes like every other outbound row ([MessageIds.outbound]) — not
+ * `UUID.randomUUID().toString()`, which an outbound lookup by uuid never finds again.
+ * A top-level function (not a method) so it is testable without booting the service.
+ */
+internal fun undeliverableRecipientRow(
+    contactId: String,
+    sharedPath: String,
+    durationMs: Int,
+    deleteAfterMs: Long,
+    waveformPeaks: ByteArray,
+    tooLarge: Boolean,
+    now: Long,
+    frameUuid: ByteArray = MessageIds.toBytes(UUID.randomUUID()),
+): MessageEntity = MessageEntity(
+    uuid = MessageIds.outbound(frameUuid),
+    contactId = contactId,
+    direction = MessageEntity.DIRECTION_OUTBOUND,
+    state = MessageEntity.STATE_UNDELIVERABLE,
+    transport = TransportType.UNKNOWN,
+    encryptedFilePath = sharedPath,
+    durationMs = durationMs,
+    deleteAfterMs = deleteAfterMs,
+    scheduledDeleteAt = 0L,
+    transcription = null,
+    createdAt = now,
+    sentAt = 0L,
+    deliveredAt = 0L,
+    // Too-large is a permanent, non-retryable status; any other failure can be retried
+    // once ManualRetry queues it again (its own delivery_state stays PENDING for that).
+    delivery_state = if (tooLarge) MessageEntity.DELIVERY_TOO_LARGE else MessageEntity.DELIVERY_PENDING,
+    waveformPeaks = waveformPeaks,
+)
 
 class VoiceDropService : Service() {
 
@@ -62,29 +94,16 @@ class VoiceDropService : Service() {
 
     // DR17.5 W3 — long-lived ratchet components owned by the service so the
     // ConnectionManager (which routes wire bytes) gets the same instances on
-    // both inbound and outbound paths. Reset retransmit job's coroutine scope
-    // is the service scope so it survives until the service stops.
+    // both inbound and outbound paths. The outbox runs in the service scope, so it
+    // goes on until the service stops.
     private lateinit var ratchetSender: RatchetEncryptAndSend
-    private lateinit var pendingOutboxReplay: PendingOutboxReplay
-    private lateinit var resetRetransmitJob: ResetRetransmitJob
+    private lateinit var outboxScheduler: OutboxScheduler
     private lateinit var resetReceive: ResetReceive
     private lateinit var ownFingerprint32: ByteArray
 
-    private val audioRecorder = AudioRecorder()
     private val audioPlayer = AudioPlayer()
 
-    // Record start/stop/cancel each ran as an independent coroutine on
-    // multithreaded IO — a fast double-tap could run STOP before START
-    // finished, leaving the mic recording forever with no state to stop it.
-    // The serial dispatcher makes transitions begin in launch order; the mutex
-    // keeps each transition atomic across its suspension points.
-    private val recordSerial = Dispatchers.IO.limitedParallelism(1)
-    private val recordMutex = Mutex()
-
-    private var recordingContactIds: List<String> = emptyList()
-    private var recordStartTime: Long = 0L
-    private var recordStartElapsedRealtime: Long = 0L
-    private var recordingJob: Deferred<AudioRecorder.RecordResult>? = null
+    private lateinit var recordings: RecordingController
     private var wakeLock: PowerManager.WakeLock? = null
     private var playbackHandle: AudioPlayer.PlaybackHandle? = null
 
@@ -95,35 +114,36 @@ class VoiceDropService : Service() {
 
         db = AppDatabase.getInstance(this)
         repository = MessageRepository(db.contactDao(), db.messageDao(), db.pendingActionDao())
+        recordings = RecordingController(
+            recorder = AudioRecorder(),
+            listener = recordingListener,
+            scope = scope,
+            serialDispatcher = Dispatchers.IO.limitedParallelism(1),
+            elapsedRealtime = SystemClock::elapsedRealtime
+        )
 
         ownFingerprint32 = Bootstrap.fingerprintBytes(keyManager.getPublicKeyBytes())
 
-        // The transmit lambda dereferences `connectionManager` at call time, not
-        // capture time, so ACTION_RELOAD_CONFIG can swap the connection manager
-        // without breaking outbound paths.
-        val transmitForRatchet: suspend (String, ByteArray) -> Unit = { id, bytes ->
-            val transport = connectionManager.transmit(id, bytes)
-            if (transport == TransportType.UNKNOWN) {
-                // Active-backoff is already armed by transmit() and the outbox
-                // row is in place via the ratchet txn; raise so encryptAndSend's
-                // runCatching surfaces the miss for telemetry but does NOT roll
-                // back the persisted state.
-                throw IOException("transmit: no path for ${id.take(8)} — outbox replay owns retries")
-            }
-        }
-        val transmitForReplay: suspend (Int, String, ByteArray) -> Boolean = { _, id, bytes ->
-            connectionManager.transmit(id, bytes) != TransportType.UNKNOWN
-        }
+        outboxScheduler = OutboxScheduler(
+            outbox = PendingOutboxReplay(
+                db = db,
+                wrapMac = keyManager,
+                sealer = RatchetSealer(db, keyManager, ownFingerprint32),
+                // Dereferences `connectionManager` at call time, not capture time, so
+                // ACTION_RELOAD_CONFIG can swap it without breaking outbound paths.
+                transmit = { contactId, frame -> connectionManager.transmit(contactId, frame) }
+            ),
+            scope = scope,
+            keepAwake = ::keepAwakeWhileSending
+        )
 
         ratchetSender = RatchetEncryptAndSend(
             db = db,
             wrapMac = keyManager,
             ownFingerprint32 = ownFingerprint32,
-            transmit = transmitForRatchet
+            transmit = { contactId, _ -> outboxScheduler.wake(contactId) }
         )
         val ratchetReceiver = RatchetDecryptAndPersist(db, keyManager, ownFingerprint32)
-        val receiptInboundHandler = ReceiptInboundHandler(db)
-        val playedInboundHandler = PlayedInboundHandler(db)
         resetReceive = ResetReceive(
             db = db,
             wrapMac = keyManager,
@@ -142,16 +162,6 @@ class VoiceDropService : Service() {
                 }
             }
         )
-        pendingOutboxReplay = PendingOutboxReplay(
-            db = db,
-            wrapMac = keyManager,
-            transmit = transmitForReplay
-        )
-        resetRetransmitJob = ResetRetransmitJob(
-            db = db,
-            replay = pendingOutboxReplay,
-            scope = scope
-        )
         val autoResetTrigger = AutoResetTrigger(db, resetReceive)
         val ingestRateLimiter = IngestRateLimiter()
 
@@ -165,13 +175,10 @@ class VoiceDropService : Service() {
             workerUrl = workerUrl,
             db = db,
             ratchetReceiver = ratchetReceiver,
-            receiptInboundHandler = receiptInboundHandler,
-            playedInboundHandler = playedInboundHandler,
             resetReceive = resetReceive,
             autoResetTrigger = autoResetTrigger,
             ingestRateLimiter = ingestRateLimiter,
-            pendingOutboxReplay = pendingOutboxReplay,
-            resetRetransmitJob = resetRetransmitJob,
+            outboxScheduler = outboxScheduler,
             relayFallbackEnabled = relayFallback
         )
         connectionManager.start()
@@ -192,26 +199,8 @@ class VoiceDropService : Service() {
             Log.e(TAG, "startForeground(idle) rejected — ${e.message}")
         }
 
-        // DR17.5 W3 startup hooks — replay any outbox accumulated while the
-        // process was killed, and resume reset retransmit schedules for any
-        // contact whose previous init didn't get acked.
-        scope.launch {
-            try {
-                pendingOutboxReplay.replayAll()
-            } catch (t: Throwable) {
-                Log.w(TAG, "startup outbox replay failed", t)
-            }
-            try {
-                for (contact in repository.getAllContacts().first()) {
-                    if (contact.expecting_ack != 0) {
-                        Log.i(TAG, "startup: resuming reset retransmit for ${contact.id.take(8)}")
-                        resetRetransmitJob.start(contact.id)
-                    }
-                }
-            } catch (t: Throwable) {
-                Log.w(TAG, "startup reset-retransmit resume failed", t)
-            }
-        }
+        // Go on with messages, receipts and resets that an earlier process left.
+        outboxScheduler.networkAvailable()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -222,8 +211,6 @@ class VoiceDropService : Service() {
                 val newUrl = prefs.getString("signaling_url", "") ?: ""
                 val relayFallback = prefs.getBoolean(PREF_RELAY_FALLBACK_ENABLED, true)
                 val ratchetReceiver = RatchetDecryptAndPersist(db, keyManager, ownFingerprint32)
-                val receiptInboundHandler = ReceiptInboundHandler(db)
-                val playedInboundHandler = PlayedInboundHandler(db)
                 val autoResetTrigger = AutoResetTrigger(db, resetReceive)
                 val ingestRateLimiter = IngestRateLimiter()
                 connectionManager = ConnectionManager(
@@ -233,37 +220,27 @@ class VoiceDropService : Service() {
                     workerUrl = newUrl,
                     db = db,
                     ratchetReceiver = ratchetReceiver,
-                    receiptInboundHandler = receiptInboundHandler,
-                    playedInboundHandler = playedInboundHandler,
                     resetReceive = resetReceive,
                     autoResetTrigger = autoResetTrigger,
                     ingestRateLimiter = ingestRateLimiter,
-                    pendingOutboxReplay = pendingOutboxReplay,
-                    resetRetransmitJob = resetRetransmitJob,
+                    outboxScheduler = outboxScheduler,
                     relayFallbackEnabled = relayFallback
                 )
                 connectionManager.start()
             }
             ACTION_FLUSH_OUTBOX -> {
-                // Triggered from QrPairActivity after pairing (auto-HELLO outbox row)
-                // and from any UI that wants an immediate replay without waiting for
-                // NetworkCallback.onAvailable.
-                scope.launch {
-                    try {
-                        pendingOutboxReplay.replayAll()
-                    } catch (t: Throwable) {
-                        Log.w(TAG, "ACTION_FLUSH_OUTBOX: replay failed", t)
-                    }
-                }
+                // From UI that queued a frame itself: pairing (auto-HELLO), session
+                // reset, retracting a message.
+                outboxScheduler.wakeAll()
             }
             ACTION_RECORD_START -> {
                 val ids = intent.getStringArrayExtra(EXTRA_CONTACT_IDS)?.toList()
                     ?: intent.getStringExtra(EXTRA_CONTACT_ID)?.let { listOf(it) }
                     ?: return START_STICKY
-                startRecording(ids)
+                recordings.start(ids)
             }
-            ACTION_RECORD_STOP -> stopRecording()
-            ACTION_RECORD_CANCEL -> cancelRecording()
+            ACTION_RECORD_STOP -> recordings.stop()
+            ACTION_RECORD_CANCEL -> recordings.cancel()
             ACTION_PLAY -> {
                 val uuid = intent.getStringExtra(EXTRA_UUID) ?: return START_STICKY
                 play(uuid)
@@ -296,204 +273,136 @@ class VoiceDropService : Service() {
         return START_STICKY
     }
 
-    private fun startRecording(contactIds: List<String>) {
-        if (contactIds.isEmpty()) return
-        scope.launch(recordSerial) {
-            recordMutex.withLock {
-                // Reject START unless idle — a second START would overwrite
-                // audioRecord/recordingJob without releasing the first AudioRecord.
-                if (recordingContactIds.isNotEmpty() || recordingJob != null) {
-                    Log.w(TAG, "startRecording: already recording — ignored")
-                    return@withLock
-                }
-                recordingContactIds = contactIds
-                recordStartTime = System.currentTimeMillis()
-                recordStartElapsedRealtime = SystemClock.elapsedRealtime()
+    /** Shows, sends and reports what [RecordingController] records. */
+    private val recordingListener = object : RecordingController.Listener {
 
-                val firstContact = repository.getContact(contactIds.first())
-                // Notification label: single name if 1 recipient, "N recipients" otherwise.
-                val notificationLabel = if (contactIds.size == 1) {
-                    firstContact?.name ?: "Contact"
-                } else {
-                    "${contactIds.size} recipients"
-                }
-
-                val notification = notificationHelper.buildRecordingNotification(
-                    notificationLabel,
-                    recordStartTime,
-                )
-                // Record start is always user-initiated, so the mic FGS type is
-                // permitted here (Android 14+ while-in-use restriction).
-                ServiceCompat.startForeground(
-                    this@VoiceDropService,
-                    NOTIFICATION_ID_RECORDING,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                )
-
-                vibrateDouble()
-                ServiceState.updateState(
-                    ServiceState.State.RECORDING,
-                    contactIds,
-                    recordStartElapsedRealtime,
-                    recordStartTime,
-                )
-                refreshAllWidgets()
-
-                try {
-                    audioRecorder.start()
-                    recordingJob = scope.async { audioRecorder.recordLoop { } }
-                } catch (e: Exception) {
-                    Log.e(TAG, "Failed to start recording", e)
-                    recordingContactIds = emptyList()
-                    returnToIdle()
-                }
+        override suspend fun onStarting(contactIds: List<String>, startedAtElapsed: Long) {
+            val startedAtWallClock = System.currentTimeMillis()
+            // Notification label: single name if 1 recipient, "N recipients" otherwise.
+            val notificationLabel = if (contactIds.size == 1) {
+                repository.getContact(contactIds.first())?.name ?: "Contact"
+            } else {
+                "${contactIds.size} recipients"
             }
+
+            val notification = notificationHelper.buildRecordingNotification(
+                notificationLabel,
+                startedAtWallClock,
+            )
+            // Record start is always user-initiated, so the mic FGS type is
+            // permitted here (Android 14+ while-in-use restriction).
+            ServiceCompat.startForeground(
+                this@VoiceDropService,
+                NOTIFICATION_ID_RECORDING,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            )
+
+            vibrateDouble()
+            ServiceState.updateState(
+                ServiceState.State.RECORDING,
+                contactIds,
+                startedAtElapsed,
+                startedAtWallClock,
+            )
+            refreshAllWidgets()
         }
-    }
 
-    private fun stopRecording() {
-        scope.launch(recordSerial) {
-            recordMutex.withLock {
-            val contactIds = recordingContactIds.takeIf { it.isNotEmpty() } ?: return@withLock
-            recordingContactIds = emptyList()
-
+        override suspend fun onStopping(contactIds: List<String>, limitReached: Boolean) {
             vibrateSingle()
             ServiceState.updateState(ServiceState.State.SENDING, contactIds)
             refreshAllWidgets()
-            notificationHelper.updateRecordingNotification(NOTIFICATION_ID_RECORDING, "Sending…")
-
-            try {
-                audioRecorder.stopRecording()
-                val recordResult = recordingJob?.await() ?: run {
-                    Log.w(TAG, "stopRecording: no recordingJob (start failed?) — nothing to send")
-                    return@withLock
-                }
-                recordingJob = null
-                val opusBytes = recordResult.opus
-                val waveformPeaks = recordResult.peaks
-                // Monotonic clock — wall clock can step (NTP) mid-recording and
-                // produce a negative/wrong duration that is persisted + sent.
-                val durationMs = (SystemClock.elapsedRealtime() - recordStartElapsedRealtime).toInt()
-
-                // Per-contact auto-delete window: each recipient's row honors that
-                // contact's autoDeleteAfterMs setting.
-                val deleteAfterMsByContact = mutableMapOf<String, Long>()
-                for (id in contactIds) {
-                    val c = repository.getContact(id)
-                    if (c != null) deleteAfterMsByContact[id] = c.autoDeleteAfterMs
-                }
-                val liveRecipients = contactIds.filter { it in deleteAfterMsByContact }
-                if (liveRecipients.isEmpty()) {
-                    Log.w(TAG, "stopRecording: no live recipients (all deleted mid-record?) — dropping send")
-                    return@withLock
-                }
-
-                acquireWakeLock()
-
-                val sender = MultiRecipientSender(
-                    messagesDir = File(filesDir, "messages"),
-                    encryptAndSend = ratchetSender::encryptAndSend,
-                )
-                val result = sender.sendVoice(
-                    recipientIds = liveRecipients,
-                    opusBytes = opusBytes,
-                    durationMs = durationMs,
-                    deleteAfterMsByContact = deleteAfterMsByContact,
-                    waveformPeaks = waveformPeaks,
-                )
-
-                if (result.failedRecipientIds.isNotEmpty()) {
-                    // Partial failure was previously silent and unrecoverable (no
-                    // row, no retry, no feedback unless ALL failed). Persist an
-                    // UNDELIVERABLE row per failed recipient so the failure shows
-                    // in history, and name the failed contacts in the toast.
-                    if (result.sharedPath != null) {
-                        val now = System.currentTimeMillis()
-                        for (id in result.failedRecipientIds) {
-                            repository.insertMessage(
-                                MessageEntity(
-                                    uuid = UUID.randomUUID().toString(),
-                                    contactId = id,
-                                    direction = MessageEntity.DIRECTION_OUTBOUND,
-                                    state = MessageEntity.STATE_UNDELIVERABLE,
-                                    transport = TransportType.UNKNOWN,
-                                    encryptedFilePath = result.sharedPath,
-                                    durationMs = durationMs,
-                                    deleteAfterMs = deleteAfterMsByContact[id] ?: 0L,
-                                    scheduledDeleteAt = 0L,
-                                    transcription = null,
-                                    createdAt = now,
-                                    sentAt = 0L,
-                                    deliveredAt = 0L,
-                                    waveformPeaks = waveformPeaks,
-                                )
-                            )
-                        }
-                    }
-                    val toastText = if (result.successfulRecipientIds.isEmpty()) {
-                        // All recipients failed: same UX as the legacy single-recipient
-                        // AwaitingFirstReceive toast. Concrete cause is in the logs.
-                        "Setting up secure channel — try again in a moment"
-                    } else {
-                        val failedNames = result.failedRecipientIds
-                            .map { repository.getContact(it)?.name ?: "Contact" }
-                        "Couldn't send to ${failedNames.joinToString()}"
-                    }
-                    android.os.Handler(android.os.Looper.getMainLooper()).post {
-                        android.widget.Toast.makeText(
-                            this@VoiceDropService,
-                            toastText,
-                            android.widget.Toast.LENGTH_SHORT
-                        ).show()
-                    }
-                }
-                Log.i(
-                    TAG,
-                    "sent voice memo (${durationMs}ms) to ${result.successfulRecipientIds.size}/" +
-                        "${liveRecipients.size} recipients — failed: ${result.failedRecipientIds.joinToString { it.take(8) }}"
-                )
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to send message", e)
-            } finally {
-                releaseWakeLock()
-                returnToIdle()
-            }
+            if (limitReached) {
+                val message = getString(R.string.recording_limit_reached)
+                notificationHelper.updateRecordingNotification(NOTIFICATION_ID_RECORDING, message)
+                showToast(message)
+            } else {
+                notificationHelper.updateRecordingNotification(NOTIFICATION_ID_RECORDING, "Sending…")
             }
         }
+
+        override suspend fun onRecorded(
+            contactIds: List<String>,
+            result: VoiceRecorder.RecordResult,
+            durationMs: Int
+        ) {
+            acquireWakeLock()
+            try {
+                sendRecording(contactIds, result, durationMs)
+            } finally {
+                releaseWakeLock()
+            }
+        }
+
+        override fun onFailed(error: Exception) {
+            Log.e(TAG, "recording or send failed", error)
+            showToast(getString(R.string.recording_failed))
+        }
+
+        override fun onIdle() = returnToIdle()
     }
 
-    /**
-     * Spec 18-record-playback-ux.md §4. Mirrors [stopRecording] up to the point
-     * where a finalised recording would be enqueued for send, then drops the
-     * opus + peak buffer on the floor: no DB row insert, no `MultiRecipientSender.sendVoice`,
-     * no outbox frame. Recording notification is dismissed; idle notification restored;
-     * `ServiceState` returns to `IDLE`; widgets refresh. Safe to call when no recording is
-     * in flight — it just no-ops via the `recordingContactIds.isEmpty()` early return.
-     */
-    private fun cancelRecording() {
-        scope.launch(recordSerial) {
-            recordMutex.withLock {
-            val contactIds = recordingContactIds.takeIf { it.isNotEmpty() } ?: return@withLock
-            recordingContactIds = emptyList()
+    private suspend fun sendRecording(
+        contactIds: List<String>,
+        recordResult: VoiceRecorder.RecordResult,
+        durationMs: Int
+    ) {
+        val opusBytes = recordResult.opus
+        val waveformPeaks = recordResult.peaks
 
-            try {
-                audioRecorder.stopRecording()
-                // Await the loop so it tears down AudioRecord cleanly. Result is discarded.
-                runCatching { recordingJob?.await() }
-                recordingJob = null
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "cancelRecording: recorder teardown failed (ignored)", e)
-            } finally {
-                returnToIdle()
-                Log.i(TAG, "recording cancelled for ${contactIds.size} recipient(s); buffer discarded")
+        // Per-contact auto-delete window: each recipient's row honors that
+        // contact's autoDeleteAfterMs setting.
+        val deleteAfterMsByContact = mutableMapOf<String, Long>()
+        for (id in contactIds) {
+            val c = repository.getContact(id)
+            if (c != null) deleteAfterMsByContact[id] = c.autoDeleteAfterMs
+        }
+        val liveRecipients = contactIds.filter { it in deleteAfterMsByContact }
+        if (liveRecipients.isEmpty()) {
+            Log.w(TAG, "sendRecording: no live recipients (all deleted mid-record?) — dropping send")
+            return
+        }
+
+        val sender = MultiRecipientSender(
+            messagesDir = File(filesDir, "messages"),
+            messageDao = db.messageDao(),
+            encryptAndSend = ratchetSender::encryptAndSend,
+        )
+        val result = sender.sendVoice(
+            recipientIds = liveRecipients,
+            opusBytes = opusBytes,
+            durationMs = durationMs,
+            deleteAfterMsByContact = deleteAfterMsByContact,
+            waveformPeaks = waveformPeaks,
+        )
+
+        if (result.failedRecipientIds.isNotEmpty()) {
+            // The failure shows in history, where it can be retried. Name the
+            // failed contacts here.
+            val toastText = if (result.tooLarge) {
+                getString(R.string.recording_too_large)
+            } else if (result.successfulRecipientIds.isEmpty()) {
+                // All recipients failed: the recording is kept (see undeliverableRecipientRow)
+                // so the user can retry it from history instead of losing it.
+                getString(R.string.recording_all_failed)
+            } else {
+                val failedNames = result.failedRecipientIds
+                    .map { repository.getContact(it)?.name ?: "Contact" }
+                "Couldn't send to ${failedNames.joinToString()}"
             }
-            }
+            showToast(toastText)
+        }
+        Log.i(
+            TAG,
+            "sent voice memo (${durationMs}ms) to ${result.successfulRecipientIds.size}/" +
+                "${liveRecipients.size} recipients — failed: ${result.failedRecipientIds.joinToString { it.take(8) }}"
+        )
+    }
+
+    private fun showToast(text: String) {
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_LONG).show()
         }
     }
 
@@ -544,7 +453,7 @@ class VoiceDropService : Service() {
                     message.state != MessageEntity.STATE_PLAYED
                 // Local STATE_PLAYED is the receiver's "I listened" marker — only ever
                 // written on INBOUND rows. Outbound rows reach STATE_PLAYED solely via a
-                // received KIND_PLAYED receipt (PlayedInboundHandler.markPlayed). Flipping
+                // received KIND_PLAYED receipt (PlayedInboundHandler). Flipping
                 // an outbound row on local playback — e.g. reviewing your own sent message,
                 // or playing a note-to-self — would light the blue ✓✓ before the recipient
                 // ever listened.
@@ -609,18 +518,17 @@ class VoiceDropService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        audioRecorder.stopRecording()
-        recordingJob?.cancel()
-        recordingJob = null
-        recordingContactIds = emptyList()
+        recordings.cancel()
         releaseWakeLock()
         stopSelf()
     }
 
     override fun onDestroy() {
         connectionManager.stop()
-        resetRetransmitJob.cancelAll()
         scope.cancel()
+        // ServiceState outlives the service; a recording that ended with it must
+        // not leave the buttons showing "recording".
+        ServiceState.updateState(ServiceState.State.IDLE, emptyList())
         releaseWakeLock()
         super.onDestroy()
     }
@@ -645,6 +553,22 @@ class VoiceDropService : Service() {
         } else {
             @Suppress("DEPRECATION")
             getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+        }
+    }
+
+    /**
+     * Sending starts after the recording's own wake lock ended, and retries start by
+     * themselves. The limit is for a pass that hangs; reasoned, not measured (2026-12-25).
+     */
+    private suspend fun keepAwakeWhileSending(pass: suspend () -> Unit) {
+        val lock = (getSystemService(Context.POWER_SERVICE) as PowerManager)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "VoiceDrop:outbox")
+        lock.setReferenceCounted(false) // so releasing it after the limit is not an error
+        lock.acquire(10 * 60_000L)
+        try {
+            pass()
+        } finally {
+            lock.release()
         }
     }
 
