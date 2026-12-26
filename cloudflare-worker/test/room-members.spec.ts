@@ -165,3 +165,25 @@ describe('a room full of connections that never log in', () => {
     expect(connections.every(isOpen)).toBe(true);
   });
 });
+
+// A connection that sleeps through a deployment stays open, with what the older version stored.
+describe('a connection opened by a Worker version that did not check the room', () => {
+  it('is closed when the room wakes up, and the phone can connect again', async () => {
+    const { first, second, roomKey } = await roomOfTwo();
+    const old = await first.join(roomKey);
+    const current = await second.join(roomKey);
+    await runInDurableObject(roomStub(roomKey), (_instance, state) => {
+      const socket = state.getWebSockets().find((ws) => ws.deserializeAttachment()?.fingerprint === first.fp)!;
+      const { members, openOrder, ...stored } = socket.deserializeAttachment();
+      socket.serializeAttachment({ ...stored, primary: true });
+      new SignalingRoom(state, env as any); // what the runtime does on wake-up
+    });
+
+    await vi.waitFor(() => expect(isOpen(old)).toBe(false));
+    expect(isOpen(current)).toBe(true);
+    const again = await first.join(roomKey);
+    expect(await first.received(again)).toMatchObject([
+      { type: 'auth_token' }, { type: 'peer_hello', fingerprint: second.fp },
+    ]);
+  });
+});

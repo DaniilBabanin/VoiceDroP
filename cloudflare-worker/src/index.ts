@@ -180,7 +180,16 @@ const MAX_ACK_IDS_PER_REQUEST = 1000;
 const SWEEP_CURSOR_KEY = 'relay_sweep_cursor';
 
 export class SignalingRoom implements DurableObject {
-  constructor(private state: DurableObjectState, _env: Env) {}
+  constructor(private state: DurableObjectState, _env: Env) {
+    // A sleeping connection stays open through a deployment (Cloudflare docs, read
+    // 2026-12-26). One without `members` was opened by an older version, which did not check
+    // whether the phone belongs to this room. The app connects again when it is closed.
+    for (const ws of this.openSockets()) {
+      if (this.attach(ws)?.members) continue;
+      ws.serializeAttachment({}); // no longer counts as a connection of its phone
+      ws.close(1012, 'Service Restart');
+    }
+  }
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
