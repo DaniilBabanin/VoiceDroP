@@ -127,11 +127,16 @@ export default {
 // next to the WebSocket and re-supplies it on wake via deserializeAttachment().
 // Auth-first handshake: auth_request/auth_response run with no presence state;
 // `authedFp` is set only after the DH proof verifies, and `hello` is accepted
-// only for that fingerprint. `primary` = first authed WS that hello'd with this
-// fingerprint owns the presence / outbox_ping role; secondary connections
-// (e.g. path3 send WS) attach but stay out of broadcasts.
+// only for that fingerprint.
+//
+// A phone can have several connections: the lasting one it listens on, a short one for
+// every send attempt, and one that broke but was not closed yet. They look the same from
+// here, so all of them count: the phone is online while any is open, and gets its messages
+// on all of them. The app ignores what it does not need on the short one.
 type WsAttach = {
-  fingerprint?: string; stunAddr?: string; primary?: boolean;
+  // Set by hello. `stunAddr` is the phone's newest address, on all its connections.
+  // `helloOrder` counts up within a phone.
+  fingerprint?: string; stunAddr?: string; helloOrder?: number;
   authNonce?: string; authIdentityPub?: string; // b64
   authedFp?: string; // hex; set after proof verification
 };
@@ -223,14 +228,7 @@ export class SignalingRoom implements DurableObject {
         }
       }
 
-      const recipient = this.primaryFor(recipientFp);
-      if (recipient) {
-        try {
-          recipient.send(JSON.stringify({ type: 'outbox_ping', count }));
-        } catch (e) {
-          console.log(`relay outbox_ping error: ${e}`);
-        }
-      }
+      this.sendToPhone(recipientFp, { type: 'outbox_ping', count });
       return new Response('OK', { status: 200 });
     }
 
@@ -319,14 +317,7 @@ export class SignalingRoom implements DurableObject {
         return deleted > 0 ? this.adjustPendingCount(recipientFp, -deleted) : null;
       });
       if (remaining !== null && remaining > 0) {
-        const recipient = this.primaryFor(recipientFp);
-        if (recipient) {
-          try {
-            recipient.send(JSON.stringify({ type: 'outbox_ping', count: remaining }));
-          } catch (e) {
-            console.log(`ack outbox_ping error: ${e}`);
-          }
-        }
+        this.sendToPhone(recipientFp, { type: 'outbox_ping', count: remaining });
       }
       return new Response('OK', { status: 200 });
     }
@@ -428,46 +419,35 @@ export class SignalingRoom implements DurableObject {
       // hello is accepted only AFTER the DH proof bound this socket to the
       // fingerprint it claims. Pre-auth hello previously let anyone knowing the
       // (derivable) room key spoof presence, harvest peers' stunAddr (public
-      // IP:port), and steal the primary/outbox_ping role for a victim fp.
+      // IP:port), and receive the outbox_pings of a victim fp.
       if (a.authedFp !== fingerprint) {
         return;
       }
-      const primary = this.primaryFor(fingerprint);
+      const existing = this.connectionsOf(fingerprint);
       // For every send attempt the app opens a second connection, only to learn the peer's
       // address. Announcing that one as well made the peer try at once, whose attempt woke
       // this phone again: two phones with queued messages never got to wait between tries.
-      const reachableAnew = !primary || this.attach(primary)?.stunAddr !== stunAddr;
-      ws.serializeAttachment({ ...a, fingerprint, stunAddr, primary: !primary } as WsAttach);
-      if (primary && reachableAnew) {
-        // Peers are told the address of the primary, so it must be the newest one.
-        primary.serializeAttachment({ ...this.attach(primary), stunAddr } as WsAttach);
+      const reachableAnew = existing.length === 0 || this.attach(existing[0])?.stunAddr !== stunAddr;
+      const helloOrder = 1 + Math.max(0, ...existing.map((other) => this.attach(other)?.helloOrder ?? 0));
+      ws.serializeAttachment({ ...a, fingerprint, stunAddr, helloOrder } as WsAttach);
+      for (const other of existing) {
+        if (other !== ws) other.serializeAttachment({ ...this.attach(other), stunAddr } as WsAttach);
       }
+      if (reachableAnew) this.announce(fingerprint, stunAddr);
 
-      if (reachableAnew) this.broadcastPresence(fingerprint, true);
-
-      // Tell this socket the address of every other primary in the room, and them ours
-      for (const peer of this.allPrimaries()) {
+      const peerAddresses = new Map<string, string | undefined>();
+      for (const peer of this.connectionsOfOthers(fingerprint)) {
         const pa = this.attach(peer);
-        if (!pa || pa.fingerprint === fingerprint || peer === ws) continue;
-        try {
-          ws.send(JSON.stringify({ type: 'peer_hello', fingerprint: pa.fingerprint, stunAddr: pa.stunAddr }));
-        } catch {
-          // ignore
-        }
-        if (!reachableAnew) continue;
-        try {
-          peer.send(JSON.stringify({ type: 'peer_hello', fingerprint, stunAddr }));
-        } catch {
-          // peer socket already closed
-        }
+        if (pa?.fingerprint) peerAddresses.set(pa.fingerprint, pa.stunAddr);
+      }
+      for (const [peerFp, peerAddr] of peerAddresses) {
+        this.sendTo(ws, { type: 'peer_hello', fingerprint: peerFp, stunAddr: peerAddr ?? '' });
       }
 
       // Notify this peer of any queued relay frames
       try {
         const count = await this.pendingCount(fingerprint);
-        if (count > 0) {
-          ws.send(JSON.stringify({ type: 'outbox_ping', count }));
-        }
+        if (count > 0) this.sendTo(ws, { type: 'outbox_ping', count });
       } catch (e) {
         console.log(`hello outbox_ping error: ${e}`);
       }
@@ -576,12 +556,18 @@ export class SignalingRoom implements DurableObject {
   }
 
   private handleClose(ws: WebSocket): void {
-    const a = this.attach(ws);
-    if (!a || !a.fingerprint) return;
-    // Only the primary closing flips presence offline. Secondary (path3 send WS)
-    // closes leave presence intact — matching the pre-hibernation behaviour.
-    if (a.primary) {
-      this.broadcastPresence(a.fingerprint, false);
+    const closed = this.attach(ws);
+    if (!closed?.fingerprint) return;
+    ws.serializeAttachment({}); // the runtime may still list it
+    const left = this.connectionsOf(closed.fingerprint);
+    if (left.length === 0) {
+      for (const peer of this.connectionsOfOthers(closed.fingerprint)) {
+        this.sendTo(peer, { type: 'presence', online: false });
+      }
+    } else if (left.some((other) => (this.attach(other)?.helloOrder ?? 0) > (closed.helloOrder ?? 0))) {
+      // The phone connected again while this connection was already dead, so it was out of
+      // reach for a while. A send attempt never gets here: its connection is the newest.
+      this.announce(closed.fingerprint, closed.stunAddr ?? '');
     }
   }
 
@@ -593,25 +579,34 @@ export class SignalingRoom implements DurableObject {
     }
   }
 
-  private allPrimaries(): WebSocket[] {
-    return this.state.getWebSockets().filter((ws) => this.attach(ws)?.primary === true);
+  private connectionsOf(fingerprint: string): WebSocket[] {
+    return this.state.getWebSockets().filter((ws) => this.attach(ws)?.fingerprint === fingerprint);
   }
 
-  private primaryFor(fingerprint: string): WebSocket | undefined {
-    return this.allPrimaries().find((ws) => this.attach(ws)?.fingerprint === fingerprint);
-  }
-
-  private broadcastPresence(excludeFp: string, online: boolean): void {
-    const msg = JSON.stringify({ type: 'presence', online });
-    for (const ws of this.allPrimaries()) {
+  private connectionsOfOthers(fingerprint: string): WebSocket[] {
+    return this.state.getWebSockets().filter((ws) => {
       const a = this.attach(ws);
-      if (a && a.fingerprint !== excludeFp) {
-        try {
-          ws.send(msg);
-        } catch {
-          // ignore closed sockets
-        }
-      }
+      return !!a?.fingerprint && a.fingerprint !== fingerprint;
+    });
+  }
+
+  /** Tells the peer that this phone can be reached now, so that it sends what is waiting. */
+  private announce(fingerprint: string, stunAddr: string): void {
+    for (const peer of this.connectionsOfOthers(fingerprint)) {
+      this.sendTo(peer, { type: 'presence', online: true });
+      this.sendTo(peer, { type: 'peer_hello', fingerprint, stunAddr });
+    }
+  }
+
+  private sendToPhone(fingerprint: string, signal: Signal): void {
+    for (const ws of this.connectionsOf(fingerprint)) this.sendTo(ws, signal);
+  }
+
+  private sendTo(ws: WebSocket, signal: Signal): void {
+    try {
+      ws.send(JSON.stringify(signal));
+    } catch (e) {
+      console.log(`${signal.type} not sent: ${e}`); // already closed
     }
   }
 }

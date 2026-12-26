@@ -1,4 +1,5 @@
 import { env, runInDurableObject } from 'cloudflare:test';
+import { expect, vi } from 'vitest';
 import worker, { SignalingRoom } from '../src/index';
 import { getAuthSecret, mintToken, fromHex } from '../src/auth';
 
@@ -74,39 +75,48 @@ export class TestRoom {
   }
 
   /** Connects a phone as the app does: authenticated (without the handshake), then hello.
-   *  Returns the messages it receives, which keep arriving. */
-  async connect(fpHex: string, stunAddr: string): Promise<string[]> {
-    const received: string[] = [];
+   *  Resolves once the room has processed the hello. */
+  async connect(fpHex: string, stunAddr = '192.0.2.1:50000'): Promise<Connection> {
     const res = await worker.fetch(new Request(`https://x/signal/${this.roomKey}`, {
       headers: { Upgrade: 'websocket' },
     }), testEnv);
-    const socket = res.webSocket!;
-    socket.accept();
-    socket.addEventListener('message', (event) => { received.push(String(event.data)); });
+    const connection = new Connection(res.webSocket!);
+    const attachments = () => runInDurableObject(this.stub(), (_instance, state) =>
+      state.getWebSockets().map((ws) => ws.deserializeAttachment()));
+    const before = countHellos(await attachments());
     await runInDurableObject(this.stub(), (_instance, state) => {
-      const newest = state.getWebSockets().find((ws) => ws.deserializeAttachment() === null)!;
-      newest.serializeAttachment({ authedFp: fpHex });
+      state.getWebSockets().find((ws) => ws.deserializeAttachment() === null)!
+        .serializeAttachment({ authedFp: fpHex });
     });
-    socket.send(JSON.stringify({ type: 'hello', fingerprint: fpHex, stunAddr }));
-    return received;
+    connection.socket.send(JSON.stringify({ type: 'hello', fingerprint: fpHex, stunAddr }));
+    await vi.waitFor(async () => expect(countHellos(await attachments())).toBe(before + 1));
+    return connection;
   }
 
-  /** Authenticated WebSocket for the recipient; resolves once it owns the primary role. */
-  async connectRecipient(): Promise<string[]> {
-    const received: string[] = [];
-    const res = await worker.fetch(new Request(`https://x/signal/${this.roomKey}`, {
-      headers: { Upgrade: 'websocket' },
-    }), testEnv);
-    const socket = res.webSocket!;
-    socket.accept();
-    socket.addEventListener('message', (event) => { received.push(String(event.data)); });
-    await runInDurableObject(this.stub(), (_instance, state) => {
-      for (const ws of state.getWebSockets()) {
-        ws.serializeAttachment({ fingerprint: this.recipientFp, authedFp: this.recipientFp, primary: true });
-      }
-    });
-    return received;
+  /** Connections the room has not seen closing. */
+  openConnections(): Promise<number> {
+    return runInDurableObject(this.stub(), (_instance, state) =>
+      state.getWebSockets().filter((ws) => ws.readyState === WebSocket.OPEN).length);
   }
+}
+
+/** The app's end of a WebSocket. */
+export class Connection {
+  /** Everything received so far, in order. */
+  readonly messages: string[] = [];
+
+  constructor(readonly socket: WebSocket) {
+    socket.accept();
+    socket.addEventListener('message', (event) => { this.messages.push(String(event.data)); });
+  }
+
+  types(): string[] {
+    return this.messages.map((message) => JSON.parse(message).type);
+  }
+}
+
+function countHellos(attachments: any[]): number {
+  return attachments.filter((attachment) => attachment?.fingerprint).length;
 }
 
 export function bytes(...values: number[]): Uint8Array { return new Uint8Array(values); }

@@ -55,7 +55,7 @@ describe('duplicate relay uploads', () => {
 
   it('pings the recipient again on a retry', async () => {
     const room = new TestRoom();
-    const received = await room.connectRecipient();
+    const received = (await room.connect(room.recipientFp)).messages;
     await room.upload(bytes(5));
     await room.upload(bytes(5));
     await expect.poll(() => received.filter((m) => m.includes('outbox_ping'))).toEqual([
@@ -89,7 +89,7 @@ describe('duplicate relay uploads', () => {
 
   it('pings again after an ack that leaves frames behind, and stops once none remain', async () => {
     const room = new TestRoom();
-    const received = await room.connectRecipient();
+    const received = (await room.connect(room.recipientFp)).messages;
     await room.upload(bytes(1));
     await room.upload(bytes(2));
     const { ids } = await room.pull();
@@ -116,7 +116,7 @@ describe('a new app that keeps one frame on purpose comes to rest', () => {
   // tight pull/ack/ping cycle once such a frame is involved.
   it('drains every page once per ping, and stops pinging once only the kept frame is left', async () => {
     const room = new TestRoom();
-    const received = await room.connectRecipient();
+    const received = (await room.connect(room.recipientFp)).messages;
 
     const perEntry = Math.floor((2 * 1024 * 1024) / 2) - 1; // mirrors PAGE_BYTE_BUDGET; 2 fit per page
     const keptId = 'eeee01';
