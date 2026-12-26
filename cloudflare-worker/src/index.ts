@@ -134,10 +134,11 @@ export default {
 // here, so all of them count: the phone is online while any is open, and gets its messages
 // on all of them. The app ignores what it does not need on the short one.
 type WsAttach = {
-  members?: string[]; // the two fingerprints in the room key, set when the socket opens
+  // Set when the socket opens: the two fingerprints in the room key, and a number that is
+  // higher than that of every older socket.
+  members?: string[]; openOrder?: number;
   // Set by hello. `stunAddr` is the phone's newest address, on all its connections.
-  // `helloOrder` counts up within a phone.
-  fingerprint?: string; stunAddr?: string; helloOrder?: number;
+  fingerprint?: string; stunAddr?: string;
   authNonce?: string; authIdentityPub?: string; // b64
   authedFp?: string; // hex; set after proof verification
 };
@@ -330,17 +331,24 @@ export class SignalingRoom implements DurableObject {
       return new Response('Expected WebSocket', { status: 426 });
     }
     // Bound sockets per room: peer_hello/presence fan-out is O(n²) under churn
-    // and each socket holds DO resources.
-    if (this.state.getWebSockets().length >= MAX_SOCKETS_PER_ROOM) {
-      return new Response('Too Many Connections', { status: 429 });
+    // and each socket holds DO resources. Anyone who knows the room key can open sockets,
+    // so one that has not logged in makes room for a new one, the oldest first: a phone
+    // logs in at once. Closing them after a time would not do, they could be opened again.
+    const open = this.openSockets();
+    if (open.length >= MAX_SOCKETS_PER_ROOM) {
+      const [oldest] = open.filter((ws) => !this.attach(ws)?.authedFp)
+        .sort((a, b) => this.openOrder(a) - this.openOrder(b));
+      if (!oldest) return new Response('Too Many Connections', { status: 429 });
+      oldest.close(1013, 'Too Many Connections');
     }
 
+    const openOrder = 1 + Math.max(0, ...this.state.getWebSockets().map((ws) => this.openOrder(ws)));
     const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
     // Hibernation accept: DO can evict from memory between events; we are billed
     // for duration only while a handler (webSocketMessage / fetch / alarm) runs,
     // not while the WS sits idle.
     this.state.acceptWebSocket(server);
-    server.serializeAttachment({ members: [signalMatch[1], signalMatch[2]] } as WsAttach);
+    server.serializeAttachment({ members: [signalMatch[1], signalMatch[2]], openOrder } as WsAttach);
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -432,8 +440,7 @@ export class SignalingRoom implements DurableObject {
       // address. Announcing that one as well made the peer try at once, whose attempt woke
       // this phone again: two phones with queued messages never got to wait between tries.
       const reachableAnew = existing.length === 0 || this.attach(existing[0])?.stunAddr !== stunAddr;
-      const helloOrder = 1 + Math.max(0, ...existing.map((other) => this.attach(other)?.helloOrder ?? 0));
-      ws.serializeAttachment({ ...a, fingerprint, stunAddr, helloOrder } as WsAttach);
+      ws.serializeAttachment({ ...a, fingerprint, stunAddr } as WsAttach);
       for (const other of existing) {
         if (other !== ws) other.serializeAttachment({ ...this.attach(other), stunAddr } as WsAttach);
       }
@@ -568,11 +575,12 @@ export class SignalingRoom implements DurableObject {
     if (!closed?.fingerprint) return;
     ws.serializeAttachment({}); // the runtime may still list it
     const left = this.connectionsOf(closed.fingerprint);
+    const closedOrder = closed.openOrder ?? 0;
     if (left.length === 0) {
       for (const peer of this.connectionsOfOthers(closed.fingerprint)) {
         this.sendTo(peer, { type: 'presence', online: false });
       }
-    } else if (left.some((other) => (this.attach(other)?.helloOrder ?? 0) > (closed.helloOrder ?? 0))) {
+    } else if (left.some((other) => this.openOrder(other) > closedOrder)) {
       // The phone connected again while this connection was already dead, so it was out of
       // reach for a while. A send attempt never gets here: its connection is the newest.
       this.announce(closed.fingerprint, closed.stunAddr ?? '');
@@ -585,6 +593,15 @@ export class SignalingRoom implements DurableObject {
     } catch {
       return null;
     }
+  }
+
+  private openOrder(ws: WebSocket): number {
+    return this.attach(ws)?.openOrder ?? 0;
+  }
+
+  /** Without those we closed: the runtime lists them until the other end answers. */
+  private openSockets(): WebSocket[] {
+    return this.state.getWebSockets().filter((ws) => ws.readyState === WebSocket.OPEN);
   }
 
   private connectionsOf(fingerprint: string): WebSocket[] {

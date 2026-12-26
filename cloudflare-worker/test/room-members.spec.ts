@@ -24,18 +24,19 @@ class Phone {
 
   get fp(): string { return toHex(this.fpBytes); }
 
-  /** Logs in with a valid proof and says hello. Resolves once the room has handled both. */
   async join(roomKey: string): Promise<Connection> {
-    const res = await worker.fetch(new Request(`https://x/signal/${roomKey}`, {
-      headers: { Upgrade: 'websocket' },
-    }), testEnv);
-    const connection = new Connection(res.webSocket!);
+    const connection = new Connection((await openSocket(roomKey)).webSocket!);
+    await this.logIn(roomKey, connection);
+    return connection;
+  }
+
+  /** Logs in with a valid proof and says hello. Resolves once the room has handled both. */
+  async logIn(roomKey: string, connection: Connection): Promise<void> {
     const { serverPub, nonce } = await this.requestChallenge(connection);
     const mac = await buildProofMac(this.privateKey, b64decode(serverPub), b64decode(nonce), this.fpBytes);
     const identityPub = b64encode(this.identityPub);
-    const room = testEnv.SIGNALING_ROOM.get(testEnv.SIGNALING_ROOM.idFromName(roomKey));
     // Handed to the room directly, because a refusal sends nothing that a test could wait for.
-    await runInDurableObject(room, async (instance, state) => {
+    await runInDurableObject(roomStub(roomKey), async (instance, state) => {
       const socket = state.getWebSockets().find((ws) => ws.deserializeAttachment()?.authIdentityPub === identityPub)!;
       const signals = [
         { type: 'auth_response', mac: b64encode(mac) },
@@ -43,7 +44,6 @@ class Phone {
       ];
       for (const signal of signals) await (instance as SignalingRoom).webSocketMessage(socket, JSON.stringify(signal));
     });
-    return connection;
   }
 
   /** Everything the phone was sent before now, without the challenges. */
@@ -59,6 +59,14 @@ class Phone {
     await vi.waitFor(() => expect(challenges()).toHaveLength(before + 1));
     return challenges()[before];
   }
+}
+
+function openSocket(roomKey: string): Promise<Response> {
+  return worker.fetch(new Request(`https://x/signal/${roomKey}`, { headers: { Upgrade: 'websocket' } }), testEnv);
+}
+
+function roomStub(roomKey: string): DurableObjectStub {
+  return testEnv.SIGNALING_ROOM.get(testEnv.SIGNALING_ROOM.idFromName(roomKey));
 }
 
 async function roomOfTwo() {
@@ -98,5 +106,62 @@ describe('a room belongs to the two phones in its key', () => {
     expect(await outsider.received(outsiderConnection)).toEqual([]);
     expect(await first.received(firstConnection)).toEqual(heardByFirst);
     expect(await second.received(secondConnection)).toEqual(heardBySecond);
+  });
+});
+
+const MAX_CONNECTIONS = 32; // mirrors MAX_SOCKETS_PER_ROOM
+
+/** Opens connections that never log in, and never answer when the room closes them. */
+async function openSilent(roomKey: string, count: number): Promise<Connection[]> {
+  const connections: Connection[] = [];
+  for (let i = 0; i < count; i++) {
+    const { webSocket } = await openSocket(roomKey);
+    expect(webSocket, `connection ${i}`).toBeTruthy();
+    connections.push(new Connection(webSocket!));
+  }
+  return connections;
+}
+
+function isOpen(connection: Connection): boolean {
+  return connection.socket.readyState === WebSocket.OPEN;
+}
+
+describe('a room full of connections that never log in', () => {
+  it('still lets both phones in, and keeps them connected', async () => {
+    const { first, second, roomKey } = await roomOfTwo();
+    await openSilent(roomKey, MAX_CONNECTIONS);
+    const firstConnection = await first.join(roomKey);
+    const secondConnection = await second.join(roomKey);
+    await openSilent(roomKey, 2 * MAX_CONNECTIONS);
+
+    expect(await first.received(firstConnection)).toMatchObject([
+      { type: 'auth_token' }, { type: 'presence', online: true }, { type: 'peer_hello', fingerprint: second.fp },
+    ]);
+    expect(await second.received(secondConnection)).toMatchObject([
+      { type: 'auth_token' }, { type: 'peer_hello', fingerprint: first.fp },
+    ]);
+    const openInRoom = await runInDurableObject(roomStub(roomKey), (_instance, state) =>
+      state.getWebSockets().filter((ws) => ws.readyState === WebSocket.OPEN).length);
+    expect(openInRoom).toBe(MAX_CONNECTIONS);
+  });
+
+  it('closes the oldest one first, so a phone has time to log in', async () => {
+    const { first, roomKey } = await roomOfTwo();
+    const older = await openSilent(roomKey, MAX_CONNECTIONS);
+    const [phone] = await openSilent(roomKey, 1);
+    await openSilent(roomKey, MAX_CONNECTIONS - 1);
+
+    await vi.waitFor(() => expect(older.filter(isOpen)).toEqual([]));
+    await first.logIn(roomKey, phone);
+    expect(await first.received(phone)).toMatchObject([{ type: 'auth_token' }]);
+  });
+
+  it('refuses a new connection when all the others are logged in', async () => {
+    const { first, roomKey } = await roomOfTwo();
+    const connections: Connection[] = [];
+    for (let i = 0; i < MAX_CONNECTIONS; i++) connections.push(await first.join(roomKey));
+
+    expect((await openSocket(roomKey)).status).toBe(429);
+    expect(connections.every(isOpen)).toBe(true);
   });
 });
