@@ -33,9 +33,8 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = true
-            // Strip resources unreachable from kept code. Safe here: no dynamic
-            // Resources.getIdentifier() lookups exist, so nothing is referenced
-            // by name only at runtime.
+            // Strip resources unreachable from kept code. A resource that is only
+            // looked up by name at runtime needs a rule in res/raw/keep.xml.
             isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- AboutLibraries finds its generated library list by name at runtime, which the resource
+     shrinker cannot see. Without this rule the licence screen of a release build is empty. -->
+<resources xmlns:tools="http://schemas.android.com/tools"
+    tools:keep="@raw/aboutlibraries" />
