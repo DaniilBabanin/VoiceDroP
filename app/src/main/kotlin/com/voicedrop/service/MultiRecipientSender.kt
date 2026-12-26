@@ -3,7 +3,9 @@ package com.voicedrop.service
 import com.voicedrop.crypto.FrameTooLarge
 import com.voicedrop.crypto.MessagePayload
 import com.voicedrop.crypto.SentFrame
+import com.voicedrop.storage.MessageDao
 import com.voicedrop.storage.MessageEntity
+import com.voicedrop.storage.SharedAudio
 import com.voicedrop.storage.TransportType
 import kotlinx.coroutines.CancellationException
 import java.io.File
@@ -16,15 +18,16 @@ import java.util.UUID
  * Per-recipient failures (typically [com.voicedrop.crypto.AwaitingFirstReceive]
  * for a freshly paired contact, or transient ratchet errors) are logged via
  * the returned [SendResult] but do not abort the broadcast — the surviving
- * recipients still receive the message. If every recipient fails, the audio
- * stays too: the caller writes a failed row per recipient so the recording can
- * be retried from history instead of being lost.
+ * recipients still receive the message. A failed recipient gets a failed row
+ * ([undeliverableRecipientRow]), so the recording can be retried from history
+ * instead of being lost. The file is held until all rows are saved, see [SharedAudio].
  *
  * The class is intentionally framework-light (no Android imports) so it can
  * be unit-tested without spinning up [VoiceDropService].
  */
 class MultiRecipientSender(
     private val messagesDir: File,
+    private val messageDao: MessageDao,
     private val encryptAndSend: suspend (
         contactId: String,
         plaintext: ByteArray,
@@ -35,8 +38,6 @@ class MultiRecipientSender(
     data class SendResult(
         val successfulRecipientIds: List<String>,
         val failedRecipientIds: List<String>,
-        /** Path of the shared opus blob; null when nothing survived on disk. */
-        val sharedPath: String? = null,
         /** The recording does not fit the relay, for any recipient. */
         val tooLarge: Boolean = false,
     )
@@ -71,10 +72,21 @@ class MultiRecipientSender(
         // wire-frame UUID (each recipient's row carries its own per-frame UUID).
         // Decoupling the file path from any single recipient's frame UUID keeps
         // refcount semantics straightforward.
-        val sharedFile = File(messagesDir, "${UUID.randomUUID()}.opus")
-        sharedFile.writeBytes(opusBytes)
-        val sharedPath = sharedFile.absolutePath
+        val sharedFile = File(messagesDir, "${UUID.randomUUID()}.opus").absoluteFile
+        return SharedAudio.holdWhile(messageDao, sharedFile) {
+            sharedFile.writeBytes(opusBytes)
+            sendAndSaveRows(sharedFile.path, recipientIds, opusBytes, durationMs, deleteAfterMsByContact, waveformPeaks)
+        }
+    }
 
+    private suspend fun sendAndSaveRows(
+        sharedPath: String,
+        recipientIds: List<String>,
+        opusBytes: ByteArray,
+        durationMs: Int,
+        deleteAfterMsByContact: Map<String, Long>,
+        waveformPeaks: ByteArray,
+    ): SendResult {
         val successes = mutableListOf<String>()
         val failures = mutableListOf<String>()
         var tooLarge = false
@@ -115,10 +127,20 @@ class MultiRecipientSender(
             }
         }
 
-        // Even if every recipient failed, the file stays: the caller writes a failed
-        // row per recipient so the recording is still there to retry from history.
-        // `AutoDeleteWorker.sweepOrphanOpusBlobs` catches it if that row write itself
-        // fails — same zero-refcount sweep that already covers a mid-send crash.
-        return SendResult(successes, failures, sharedPath = sharedPath, tooLarge = tooLarge)
+        val now = System.currentTimeMillis()
+        for (contactId in failures) {
+            messageDao.insert(
+                undeliverableRecipientRow(
+                    contactId = contactId,
+                    sharedPath = sharedPath,
+                    durationMs = durationMs,
+                    deleteAfterMs = deleteAfterMsByContact[contactId] ?: 0L,
+                    waveformPeaks = waveformPeaks,
+                    tooLarge = tooLarge,
+                    now = now,
+                )
+            )
+        }
+        return SendResult(successes, failures, tooLarge = tooLarge)
     }
 }

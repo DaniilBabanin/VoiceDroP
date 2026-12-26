@@ -16,7 +16,7 @@ import com.voicedrop.notification.IncomingNotifier
 import com.voicedrop.storage.AppDatabase
 import com.voicedrop.storage.ContactEntity
 import com.voicedrop.storage.MessageEntity
-import com.voicedrop.storage.MessageRepository
+import com.voicedrop.storage.SharedAudio
 import com.voicedrop.storage.TransportType
 import com.voicedrop.util.MessageIds
 import com.voicedrop.util.bytesToHex
@@ -250,7 +250,7 @@ class InboundFrameProcessor(
         contact: ContactEntity,
         deleted: MessageDeletion.Deleted?
     ) {
-        deleted?.unusedAudio?.forEach(MessageRepository::secureDelete)
+        deleted?.unusedAudio?.forEach { SharedAudio.eraseIfUnused(db.messageDao(), it) }
         deleted?.messageIds?.forEach { notifier.cancelNotification(it.hashCode()) }
         val parsed = try {
             MessagePayload.parse(result.plaintext)

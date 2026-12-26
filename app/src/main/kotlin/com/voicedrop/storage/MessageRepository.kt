@@ -78,7 +78,7 @@ class MessageRepository(
     suspend fun deleteMessageWithBlobCleanup(message: MessageEntity) {
         val path = message.encryptedFilePath
         val remaining = messageDao.deleteAndCountRemaining(message.uuid, path)
-        if (path != null && remaining == 0) secureDeleteFile(File(path))
+        if (path != null && remaining == 0) SharedAudio.eraseIfUnused(messageDao, File(path))
     }
 
     /**
@@ -90,8 +90,6 @@ class MessageRepository(
         val messages = messageDao.getByContactList(contactId)
         for (m in messages) deleteMessageWithBlobCleanup(m)
     }
-
-    private fun secureDeleteFile(file: File) = secureDelete(file)
 
     companion object {
         /**

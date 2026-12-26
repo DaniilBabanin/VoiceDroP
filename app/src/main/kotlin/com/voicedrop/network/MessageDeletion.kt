@@ -3,9 +3,9 @@ package com.voicedrop.network
 import com.voicedrop.crypto.MessagePayload
 import com.voicedrop.storage.AppDatabase
 import com.voicedrop.storage.MessageEntity
-import com.voicedrop.storage.MessageRepository
 import com.voicedrop.storage.PendingOutboundFrameEntity
 import com.voicedrop.storage.ReceivedFrameEntity
+import com.voicedrop.storage.SharedAudio
 import com.voicedrop.util.MessageIds
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -39,13 +39,14 @@ object MessageDeletion {
             }
             deleteInsideTxn(db, message)
         }) ?: return@withContext false
-        unusedAudio.forEach(MessageRepository::secureDelete)
+        unusedAudio.forEach { SharedAudio.eraseIfUnused(db.messageDao(), it) }
         true
     }
 
     /**
      * Applies the request of [contactId] to delete the message sent as [frameUuid], by
-     * either of us. Returns what was deleted; the caller wipes the audio after the commit.
+     * either of us. Returns what was deleted; after the commit, the caller passes the audio
+     * to [SharedAudio.eraseIfUnused].
      */
     fun applyRequestInsideTxn(db: AppDatabase, contactId: String, frameUuid: ByteArray, now: Long): Deleted {
         val messages = db.messageDao().findInConversationBlocking(

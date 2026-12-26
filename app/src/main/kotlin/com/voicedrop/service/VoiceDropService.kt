@@ -366,6 +366,7 @@ class VoiceDropService : Service() {
 
         val sender = MultiRecipientSender(
             messagesDir = File(filesDir, "messages"),
+            messageDao = db.messageDao(),
             encryptAndSend = ratchetSender::encryptAndSend,
         )
         val result = sender.sendVoice(
@@ -377,27 +378,8 @@ class VoiceDropService : Service() {
         )
 
         if (result.failedRecipientIds.isNotEmpty()) {
-            // Partial failure was previously silent and unrecoverable (no
-            // row, no retry, no feedback unless ALL failed). Persist a
-            // failed row per failed recipient so the failure shows in
-            // history and can be retried, and name the failed contacts
-            // in the toast.
-            if (result.sharedPath != null) {
-                val now = System.currentTimeMillis()
-                for (id in result.failedRecipientIds) {
-                    repository.insertMessage(
-                        undeliverableRecipientRow(
-                            contactId = id,
-                            sharedPath = result.sharedPath,
-                            durationMs = durationMs,
-                            deleteAfterMs = deleteAfterMsByContact[id] ?: 0L,
-                            waveformPeaks = waveformPeaks,
-                            tooLarge = result.tooLarge,
-                            now = now,
-                        )
-                    )
-                }
-            }
+            // The failure shows in history, where it can be retried. Name the
+            // failed contacts here.
             val toastText = if (result.tooLarge) {
                 getString(R.string.recording_too_large)
             } else if (result.successfulRecipientIds.isEmpty()) {
